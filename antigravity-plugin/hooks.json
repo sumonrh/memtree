@@ -1,0 +1,12 @@
+{
+  "memtree-wake": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/wake-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

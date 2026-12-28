@@ -1,0 +1,11 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "memtree",
+  "displayName": "MemTree",
+  "version": "0.3.0",
+  "description": "Bio-inspired lightweight local AI memory & project registry: automatic workspace-aware session wake-up, pinned PROJECT.md profiles, private project isolation, drift alerts, and Git-synced Markdown.",
+  "license": "MIT",
+  "homepage": "https://github.com/sumonrh/memtree",
+  "repository": "https://github.com/sumonrh/memtree",
+  "keywords": ["memory", "memtree", "project-registry", "sqlite", "fts5", "mcp"]
+}

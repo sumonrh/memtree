@@ -1,0 +1,11 @@
+{
+  "name": "memtree",
+  "version": "0.3.0",
+  "description": "Bio-inspired lightweight local AI memory & project registry (Tree + Digestive + Nervous System) with Git-syncable Markdown, SQLite FTS5, Hebbian links, private isolation, drift detection, and MCP.",
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/cli.ts --compile --outfile dist/memtree.exe",
+    "test": "bun test",
+    "dev": "bun run src/cli.ts"
+  }
+}

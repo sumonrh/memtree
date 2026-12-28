@@ -185,7 +185,7 @@ export function initVault(home: string): void {
   }
   const gitignore = path.join(home, ".gitignore");
   if (!fs.existsSync(gitignore)) {
-    fs.writeFileSync(gitignore, ".index/\ninbox/*.tmp\n", "utf8");
+    fs.writeFileSync(gitignore, ".index/\ninbox/queue.jsonl\ninbox/*.tmp\n.env\n.env.*\n", "utf8");
   }
   const userMd = path.join(home, "USER.md");
   if (!fs.existsSync(userMd)) {
@@ -857,6 +857,20 @@ export function scanRepo(
     }
   };
 
+  const DETECTABLE_STACK = new Set([
+    "bun",
+    "node.js",
+    "typescript",
+    "react",
+    "next.js",
+    "three.js",
+    "electron",
+    "rust",
+    "python",
+    "go",
+    "flutter/dart",
+    "android/gradle",
+  ]);
   const DETECTABLE_TOOLS = new Set(["vite", "tailwind css", "firebase", "docker", "cargo", "uv", "gradle"]);
 
   if (!existing && opts.initProfile) {
@@ -877,18 +891,20 @@ export function scanRepo(
     profileCreated = true;
     saveProjectDrift(home, project, []);
   } else if (existing) {
-    // Bidirectional diff: added AND removed manifest-detectable stack/tools, changed commands, skills, git HEAD
+    // Bidirectional diff: added AND removed manifest-detectable stack/tools, changed commands, local skills, git HEAD
     const exStack = new Set(existing.stack.map((s) => s.toLowerCase()));
     const detStack = new Set(detectedStack.map((s) => s.toLowerCase()));
     const addedStack = detectedStack.filter((s) => !exStack.has(s.toLowerCase()));
-    const removedStack = existing.stack.filter((s) => !detStack.has(s.toLowerCase()));
+    const removedStack =
+      detectedStack.length > 0
+        ? existing.stack.filter((s) => DETECTABLE_STACK.has(s.toLowerCase()) && !detStack.has(s.toLowerCase()))
+        : [];
     if (addedStack.length > 0) drift.push(`Stack added: ${addedStack.join(", ")}`);
     if (removedStack.length > 0) drift.push(`Stack removed from manifest: ${removedStack.join(", ")}`);
 
     const exTools = new Set(existing.tools.map((t) => t.toLowerCase()));
     const detTools = new Set(detectedTools.map((t) => t.toLowerCase()));
     const addedTools = detectedTools.filter((t) => !exTools.has(t.toLowerCase()));
-    // Only flag removed tools that are actually manifest-detectable (don't flag curated tools like MCP/CLI)
     const removedTools = existing.tools.filter(
       (t) => DETECTABLE_TOOLS.has(t.toLowerCase()) && !detTools.has(t.toLowerCase())
     );
@@ -910,7 +926,14 @@ export function scanRepo(
     const exSkills = new Set(existing.skills.map((s) => slugify(s)));
     const detSkills = new Set(detectedSkills.map((s) => slugify(s.name)));
     const addedSkills = detectedSkills.filter((s) => !exSkills.has(slugify(s.name))).map((s) => s.name);
-    const removedSkills = existing.skills.filter((s) => !detSkills.has(slugify(s)) && detectedSkills.length > 0);
+    // Only flag missing local skills whose canonical skill card actually points to a repo-local skill path
+    const mappedSkillCards = new Map(listSkillsForProject(home, project).map((c) => [slugify(c.title), c]));
+    const removedSkills = existing.skills.filter((s) => {
+      const card = mappedSkillCards.get(slugify(s));
+      const p = (card?.skillPath || "").replace(/\\/g, "/");
+      const isRepoLocal = p.startsWith("skills/") || p.startsWith(".agents/skills/") || p.startsWith(".gemini/skills/");
+      return isRepoLocal && !detSkills.has(slugify(s));
+    });
     if (addedSkills.length > 0) drift.push(`Local skills added: ${addedSkills.join(", ")}`);
     if (removedSkills.length > 0) drift.push(`Local skills missing: ${removedSkills.join(", ")}`);
 
@@ -925,11 +948,13 @@ export function scanRepo(
     if (opts.apply) {
       registerDetectedSkills(existing.visibility === "private");
       const mergedSkills = [...new Set([...existing.skills, ...detectedSkills.map((s) => s.name)])];
+      const curatedStack = existing.stack.filter((s) => !DETECTABLE_STACK.has(s.toLowerCase()));
+      const mergedStack = detectedStack.length ? [...new Set([...detectedStack, ...curatedStack])] : existing.stack;
       const curatedTools = existing.tools.filter((t) => !DETECTABLE_TOOLS.has(t.toLowerCase()));
       const mergedTools = [...new Set([...detectedTools, ...curatedTools])];
       upsertProjectProfile(home, project, {
         repoPath: absRepo,
-        stack: detectedStack.length ? detectedStack : existing.stack,
+        stack: mergedStack,
         tools: mergedTools,
         entryPoints: entryPoints.length ? entryPoints : existing.entryPoints,
         buildCmd: buildCmd || existing.buildCmd,

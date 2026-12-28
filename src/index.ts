@@ -195,6 +195,9 @@ export function rebuildIndex(home: string): number {
     }
   });
   tx();
+  try {
+    db.exec("VACUUM;");
+  } catch {}
   db.close();
   return cards.length;
 }

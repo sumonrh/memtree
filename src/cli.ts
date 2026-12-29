@@ -244,6 +244,9 @@ async function main(): Promise<void> {
       idx.upsertCard(db, card, home);
       db.close();
       console.log(`Saved [${card.id}] -> ${card.relPath}`);
+      if (card.supersededMissing && supersedes) {
+        console.error(`memtree warning: superseded card ID "${supersedes}" was not found.`);
+      }
       break;
     }
     case "edit": {
@@ -313,10 +316,16 @@ async function main(): Promise<void> {
     }
     case "wake": {
       const budget = Number.parseInt(flagVal(sub, "--budget") || "600", 10);
+      const project = flagVal(sub, "--project");
+      const cwd = flagVal(sub, "--cwd");
+      // Keep local index fresh on wake (handles fresh clones and post-git-pull sync immediately!)
+      try {
+        idx.syncIndex(home, undefined, { projectHint: project });
+      } catch {}
       process.stdout.write(
         vault.wakeContext(home, {
-          project: flagVal(sub, "--project"),
-          cwd: flagVal(sub, "--cwd"),
+          project,
+          cwd,
           budget,
         })
       );

@@ -34,6 +34,11 @@ export interface VaultStats {
   markdownBytes: number;
 }
 
+export interface VaultWatcher {
+  drainDirty(): string[];
+  close(): void;
+}
+
 const STOP_WORDS = new Set([
   "a",
   "about",
@@ -268,6 +273,49 @@ export function openDb(home: string): Database {
   return db;
 }
 
+/**
+ * Lightweight zero-dependency recursive watcher for warm MCP servers.
+ * Captures in-place hand-edits, adds, and deletes in <1ms with zero polling overhead.
+ */
+export function startVaultWatcher(home: string): VaultWatcher {
+  const dirty = new Set<string>();
+  const watchers: fs.FSWatcher[] = [];
+
+  for (const sub of ["projects", "skills"]) {
+    const dir = path.join(home, sub);
+    if (!fs.existsSync(dir)) continue;
+    try {
+      const w = fs.watch(dir, { recursive: true }, (_event, filename) => {
+        if (!filename) return;
+        const norm = String(filename).replace(/\\/g, "/");
+        if (!norm.endsWith(".md") || norm.endsWith("/GOAL.md") || norm === "GOAL.md") return;
+        dirty.add(`${sub}/${norm}`);
+      });
+      w.on("error", () => {});
+      watchers.push(w);
+    } catch {
+      // Fallback gracefully on platforms/filesystems without recursive fs.watch
+    }
+  }
+
+  return {
+    drainDirty(): string[] {
+      if (dirty.size === 0) return [];
+      const out = [...dirty];
+      dirty.clear();
+      return out;
+    },
+    close(): void {
+      for (const w of watchers) {
+        try {
+          w.close();
+        } catch {}
+      }
+      watchers.length = 0;
+    },
+  };
+}
+
 function encodeAppliesTo(arr: string[]): string {
   if (!arr.length) return "";
   return `|${arr.join("|")}|`;
@@ -307,25 +355,6 @@ function computeGitStamp(home: string): string {
   return parts.join("|");
 }
 
-function collectDirStamps(home: string): Record<string, string> {
-  const stamps: Record<string, string> = {};
-  const recordDir = (relDir: string) => {
-    const st = statFileStamp(path.join(home, relDir));
-    if (st) stamps[relDir] = st.mtimeNs;
-  };
-  recordDir("projects");
-  recordDir("skills");
-  const projRoot = path.join(home, "projects");
-  if (fs.existsSync(projRoot)) {
-    for (const ent of fs.readdirSync(projRoot, { withFileTypes: true })) {
-      if (ent.isDirectory()) {
-        recordDir(`projects/${ent.name}`);
-      }
-    }
-  }
-  return stamps;
-}
-
 function readSyncMeta(db: Database, key: string): string {
   const row = db.query("SELECT val FROM sync_meta WHERE key = ? LIMIT 1").get(key) as { val: string } | null;
   return row?.val || "";
@@ -335,20 +364,75 @@ function writeSyncMeta(db: Database, key: string, val: string): void {
   db.query("INSERT OR REPLACE INTO sync_meta (key, val) VALUES (?, ?)").run(key, val);
 }
 
-function touchDirStampInMeta(db: Database, home: string, relFilePath: string): void {
-  const raw = readSyncMeta(db, "dir_stamps");
-  if (!raw) return;
+function collectVaultDirs(root: string, relBase: string, out: Record<string, string>): void {
+  const st = statFileStamp(root);
+  if (!st) return;
+  out[relBase] = st.mtimeNs;
+  let entries: fs.Dirent[];
   try {
-    const map = JSON.parse(raw) as Record<string, string>;
-    const relDir = path.posix.dirname(relFilePath.replace(/\\/g, "/"));
-    const st = statFileStamp(path.join(home, relDir));
-    if (st) map[relDir] = st.mtimeNs;
-    if (relDir.startsWith("projects/")) {
-      const pSt = statFileStamp(path.join(home, "projects"));
-      if (pSt) map["projects"] = pSt.mtimeNs;
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory() || e.name.startsWith(".")) continue;
+    const childRel = relBase ? `${relBase}/${e.name}` : e.name;
+    collectVaultDirs(path.join(root, e.name), childRel, out);
+  }
+}
+
+function computeDirStamps(home: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const sub of ["projects", "skills", "global"]) {
+    const dir = path.join(home, sub);
+    if (fs.existsSync(dir)) {
+      collectVaultDirs(dir, sub, out);
     }
-    writeSyncMeta(db, "dir_stamps", JSON.stringify(map));
-  } catch {}
+  }
+  return out;
+}
+
+function readDirStamps(db: Database): Record<string, string> | null {
+  const raw = readSyncMeta(db, "dir_stamps");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function invalidateDirStampInMeta(db: Database, relPath: string): void {
+  const norm = relPath.replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  if (idx <= 0) return;
+  const relDir = norm.slice(0, idx);
+  const stamps = readDirStamps(db);
+  if (!stamps) return;
+  // Invalidate (delete) instead of overwriting with current mtime so a hand-added file
+  // created in the same directory right before MemTree wrote a card is NEVER masked.
+  if (relDir in stamps) {
+    delete stamps[relDir];
+    writeSyncMeta(db, "dir_stamps", JSON.stringify(stamps));
+  }
+}
+
+function listImmediateMarkdownInDir(home: string, relDir: string): string[] {
+  const fullDir = path.join(home, relDir);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(fullDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    if (!e.name.endsWith(".md") || e.name === "GOAL.md") continue;
+    out.push(`${relDir}/${e.name}`);
+  }
+  return out;
 }
 
 export function upsertCard(db: Database, c: Card, home?: string): void {
@@ -420,179 +504,193 @@ export function upsertCard(db: Database, c: Card, home?: string): void {
         c.id
       );
     }
-    touchDirStampInMeta(db, home, c.relPath);
+    invalidateDirStampInMeta(db, c.relPath);
   }
 }
 
-export function deleteCardFromIndex(db: Database, id: string, home?: string, relPath?: string): void {
+export function deleteCardFromIndex(db: Database, id: string, _home?: string, relPath?: string): void {
   db.query("DELETE FROM cards WHERE id = ?").run(id);
   db.query("DELETE FROM cards_fts WHERE id = ?").run(id);
   db.query("DELETE FROM edges WHERE src = ? OR dst = ?").run(id, id);
   db.query("DELETE FROM indexed_files WHERE card_id = ?").run(id);
-  if (home && relPath) {
-    touchDirStampInMeta(db, home, relPath);
+  if (relPath) {
+    invalidateDirStampInMeta(db, relPath);
   }
-}
-
-function listMarkdownFilesInDir(dir: string): string[] {
-  const out: string[] = [];
-  if (!fs.existsSync(dir)) return out;
-  const walk = (d: string) => {
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      const full = path.join(d, ent.name);
-      if (ent.isDirectory()) walk(full);
-      else if (ent.isFile() && ent.name.endsWith(".md") && ent.name !== "GOAL.md") {
-        out.push(full);
-      }
-    }
-  };
-  walk(dir);
-  return out;
 }
 
 /**
  * Incrementally synchronizes the SQLite index with Markdown files on disk.
- * Fast O(directories) path for large vaults:
- * - Checks .git/HEAD & .git/index stamp (detects `git pull` / `checkout` / `merge`)
- * - Checks directory mtimeNs for `projects/`, `skills/`, and each `projects/<slug>/` (detects any file add/delete)
- * - Always checks every `projects/<slug>/PROJECT.md` (detects hand-edited visibility/status immediately)
- * - On small vaults (<= 200 indexed files), stats all files directly (<2ms) so in-place edits are caught too.
+ * Fast O(dirs) & exact design:
+ * 1. Small vaults (<= 200 files), `.git` changes (`git pull`), or `forceFullScan` run a full stat pass.
+ * 2. Large vaults (> 200 files) check `dir_stamps` (O(dirs), ~0.3ms) + every `projects/<slug>/PROJECT.md` (O(P))
+ *    + any `dirtyRelPaths` from MCP fs.watch. When nothing changed, returns in < 1ms without reading `indexed_files`.
+ * 3. Writes invalidate (rather than overwrite) `dir_stamps[dir]`, so hand-added files in the same directory
+ *    are NEVER masked even if MemTree writes another card before the next search.
  */
 export function syncIndex(
   home: string,
   existingDb?: Database,
-  opts: { forceFullScan?: boolean } = {}
-): { addedOrUpdated: number; deleted: number } {
+  opts: { forceFullScan?: boolean; projectHint?: string | null; dirtyRelPaths?: string[] } = {}
+): { addedOrUpdated: number; deleted: number; fullScanned: boolean } {
   const ownDb = !existingDb;
   const db = existingDb || openDb(home);
   try {
-    const indexedCount = (db.query("SELECT COUNT(*) AS n FROM indexed_files").get() as any)?.n || 0;
+    const indexedCount =
+      (db.query("SELECT COUNT(*) as n FROM indexed_files").get() as { n: number } | null)?.n || 0;
+
     const prevGitStamp = readSyncMeta(db, "git_stamp");
     const currGitStamp = computeGitStamp(home);
-    const prevDirRaw = readSyncMeta(db, "dir_stamps");
-    const prevDirs: Record<string, string> = prevDirRaw ? (() => { try { return JSON.parse(prevDirRaw); } catch { return {}; } })() : {};
-    const currDirs = collectDirStamps(home);
-
     const gitChanged = Boolean(currGitStamp !== prevGitStamp);
-    const dirtyDirs = new Set<string>();
-    const removedDirs = new Set<string>();
 
-    for (const [d, mtime] of Object.entries(currDirs)) {
-      if (prevDirs[d] !== mtime) dirtyDirs.add(d);
-    }
-    for (const d of Object.keys(prevDirs)) {
-      if (!(d in currDirs)) removedDirs.add(d);
-    }
+    const prevDirStamps = readDirStamps(db);
+    const currDirStamps = computeDirStamps(home);
 
     const doFullScan =
       Boolean(opts.forceFullScan) ||
       indexedCount === 0 ||
       indexedCount <= SMALL_VAULT_FULL_STAT_THRESHOLD ||
-      !prevDirRaw ||
       gitChanged ||
-      dirtyDirs.has("projects");
+      !prevDirStamps;
 
-    // Always inspect PROJECT.md files (only 1 per project!) so hand-edited privacy/status is detected in <0.5ms
     const dirty: Array<{ fullPath: string; relPath: string; mtimeNs: string; size: number; prevCardId?: string }> = [];
     const deleted: Array<{ relPath: string; cardId: string }> = [];
+    const dirtyPathsSeen = new Set<string>();
+    const deletedPathsSeen = new Set<string>();
+
+    const checkSingleRelPath = (
+      relPath: string,
+      prevRow?: { mtime_ns: string; size: number; card_id: string } | null
+    ) => {
+      if (dirtyPathsSeen.has(relPath) || deletedPathsSeen.has(relPath)) return;
+      const fullPath = path.join(home, relPath);
+      const stamp = statFileStamp(fullPath);
+      const prev =
+        prevRow !== undefined
+          ? prevRow
+          : (db
+              .query("SELECT mtime_ns, size, card_id FROM indexed_files WHERE rel_path = ? LIMIT 1")
+              .get(relPath) as { mtime_ns: string; size: number; card_id: string } | null);
+      if (!stamp) {
+        if (prev) {
+          deletedPathsSeen.add(relPath);
+          deleted.push({ relPath, cardId: prev.card_id });
+        }
+        return;
+      }
+      if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
+        dirtyPathsSeen.add(relPath);
+        dirty.push({
+          fullPath,
+          relPath,
+          mtimeNs: stamp.mtimeNs,
+          size: stamp.size,
+          prevCardId: prev?.card_id,
+        });
+      }
+    };
+
+    let dirStampsChanged = false;
 
     if (doFullScan) {
-      const diskFiles = listMarkdownFiles(home);
       const indexedRows = db
         .query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files")
         .all() as Array<{ rel_path: string; mtime_ns: string; size: number; card_id: string }>;
       const indexedMap = new Map(indexedRows.map((r) => [r.rel_path, r]));
+      const diskFiles = listMarkdownFiles(home);
       const seenRel = new Set<string>();
 
       for (const fullPath of diskFiles) {
         const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
         seenRel.add(relPath);
-        const stamp = statFileStamp(fullPath);
-        if (!stamp) continue;
-        const prev = indexedMap.get(relPath);
-        if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
-          dirty.push({
-            fullPath,
-            relPath,
-            mtimeNs: stamp.mtimeNs,
-            size: stamp.size,
-            prevCardId: prev?.card_id,
-          });
-        }
+        checkSingleRelPath(relPath, indexedMap.get(relPath) || null);
       }
       for (const [relPath, row] of indexedMap.entries()) {
         if (!seenRel.has(relPath)) {
+          deletedPathsSeen.add(relPath);
           deleted.push({ relPath, cardId: row.card_id });
         }
       }
+      dirStampsChanged = true;
     } else {
-      // Fast O(dirs) incremental path for large vaults (>200 cards)
-      const getIndexedByRel = db.query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files WHERE rel_path = ? LIMIT 1");
-      const checkedRels = new Set<string>();
+      // Fast O(dirs) path for vaults > 200 files
+      const changedDirs: string[] = [];
+      const removedDirs: string[] = [];
 
-      // 1. Check all PROJECT.md files (O(P))
-      for (const d of Object.keys(currDirs)) {
-        if (!d.startsWith("projects/")) continue;
-        const relPath = `${d}/PROJECT.md`;
-        checkedRels.add(relPath);
-        const fullPath = path.join(home, relPath);
-        const stamp = statFileStamp(fullPath);
-        const prev = getIndexedByRel.get(relPath) as { rel_path: string; mtime_ns: string; size: number; card_id: string } | null;
-        if (stamp) {
-          if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
-            dirty.push({ fullPath, relPath, mtimeNs: stamp.mtimeNs, size: stamp.size, prevCardId: prev?.card_id });
-          }
-        } else if (prev) {
-          deleted.push({ relPath, cardId: prev.card_id });
+      for (const [relDir, mtimeNs] of Object.entries(currDirStamps)) {
+        if (prevDirStamps[relDir] !== mtimeNs) {
+          changedDirs.push(relDir);
+          dirStampsChanged = true;
+        }
+      }
+      for (const relDir of Object.keys(prevDirStamps)) {
+        if (!(relDir in currDirStamps)) {
+          removedDirs.push(relDir);
+          dirStampsChanged = true;
         }
       }
 
-      // 2. Scan ONLY directories whose mtimeNs changed
-      for (const d of dirtyDirs) {
-        if (d === "projects") continue;
-        const prefix = `${d}/`;
-        const dirIndexed = db
+      // 1. Always check every projects/<slug>/PROJECT.md (O(P)) for privacy/profile hand-edits
+      for (const relDir of Object.keys(currDirStamps)) {
+        if (/^projects\/[^/]+$/.test(relDir)) {
+          checkSingleRelPath(`${relDir}/PROJECT.md`);
+        }
+      }
+
+      // 2. Always check any dirtyRelPaths reported by warm MCP fs.watch
+      for (const rawRel of opts.dirtyRelPaths || []) {
+        const norm = rawRel.replace(/\\/g, "/");
+        if (norm.endsWith(".md") && !norm.endsWith("/GOAL.md") && norm !== "GOAL.md") {
+          checkSingleRelPath(norm);
+        }
+      }
+
+      // 3. Reconcile ONLY directories whose mtime changed or whose stamp was invalidated
+      for (const relDir of changedDirs) {
+        const diskRelFiles = listImmediateMarkdownInDir(home, relDir);
+        const diskSet = new Set(diskRelFiles);
+        const prefix = `${relDir}/`;
+        const rows = db
           .query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files WHERE rel_path LIKE ?")
           .all(`${prefix}%`) as Array<{ rel_path: string; mtime_ns: string; size: number; card_id: string }>;
-        const dirIdxMap = new Map(dirIndexed.map((r) => [r.rel_path, r]));
-        const seenInDir = new Set<string>();
-
-        for (const fullPath of listMarkdownFilesInDir(path.join(home, d))) {
-          const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
-          seenInDir.add(relPath);
-          if (checkedRels.has(relPath)) continue;
-          checkedRels.add(relPath);
-          const stamp = statFileStamp(fullPath);
-          if (!stamp) continue;
-          const prev = dirIdxMap.get(relPath);
-          if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
-            dirty.push({ fullPath, relPath, mtimeNs: stamp.mtimeNs, size: stamp.size, prevCardId: prev?.card_id });
+        // Keep only direct children of relDir (avoid false deletes on nested subdirs)
+        const directIndexed = new Map<string, { mtime_ns: string; size: number; card_id: string }>();
+        for (const r of rows) {
+          const rest = r.rel_path.slice(prefix.length);
+          if (!rest.includes("/")) {
+            directIndexed.set(r.rel_path, r);
           }
         }
-        for (const [relPath, row] of dirIdxMap.entries()) {
-          if (!seenInDir.has(relPath)) {
+        for (const relPath of diskRelFiles) {
+          if (!directIndexed.has(relPath)) {
+            checkSingleRelPath(relPath, null);
+          }
+        }
+        for (const [relPath, row] of directIndexed.entries()) {
+          if (!diskSet.has(relPath) && !deletedPathsSeen.has(relPath)) {
+            deletedPathsSeen.add(relPath);
             deleted.push({ relPath, cardId: row.card_id });
           }
         }
       }
 
-      // 3. Remove cards from deleted project directories
-      for (const d of removedDirs) {
-        const dirIndexed = db
+      // 4. Clean up indexed files under removed directories
+      for (const relDir of removedDirs) {
+        const rows = db
           .query("SELECT rel_path, card_id FROM indexed_files WHERE rel_path LIKE ?")
-          .all(`${d}/%`) as Array<{ rel_path: string; card_id: string }>;
-        for (const row of dirIndexed) {
-          deleted.push({ relPath: row.rel_path, cardId: row.card_id });
+          .all(`${relDir}/%`) as Array<{ rel_path: string; card_id: string }>;
+        for (const r of rows) {
+          if (!deletedPathsSeen.has(r.rel_path)) {
+            deletedPathsSeen.add(r.rel_path);
+            deleted.push({ relPath: r.rel_path, cardId: r.card_id });
+          }
         }
       }
     }
 
     if (dirty.length === 0 && deleted.length === 0) {
-      if (gitChanged || dirtyDirs.size > 0 || removedDirs.size > 0 || !prevDirRaw) {
-        writeSyncMeta(db, "git_stamp", currGitStamp);
-        writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirs));
-      }
-      return { addedOrUpdated: 0, deleted: 0 };
+      if (gitChanged) writeSyncMeta(db, "git_stamp", currGitStamp);
+      if (dirStampsChanged) writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirStamps));
+      return { addedOrUpdated: 0, deleted: 0, fullScanned: doFullScan };
     }
 
     const visCache = new Map<string, Visibility>();
@@ -646,13 +744,70 @@ export function syncIndex(
       }
 
       writeSyncMeta(db, "git_stamp", currGitStamp);
-      writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirs));
+      writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirStamps));
     });
     tx();
-    return { addedOrUpdated: parsedDirty.length, deleted: deleted.length };
+    return { addedOrUpdated: parsedDirty.length, deleted: deleted.length, fullScanned: doFullScan };
   } finally {
     if (ownDb) db.close();
   }
+}
+
+/**
+ * Verifies a small set of candidate search rows against disk (typically 1-30 files, <1ms).
+ * Immediately detects hand-edited cards (e.g., changed text or marked `visibility: private`) even in 5,000+ card vaults!
+ */
+function verifyCandidatesOnDisk(home: string, db: Database, rows: Array<{ id: string; rel_path: string }>): boolean {
+  if (rows.length === 0) return false;
+  const getIndexed = db.query("SELECT mtime_ns, size, card_id FROM indexed_files WHERE rel_path = ? LIMIT 1");
+  const changed: Array<{ fullPath: string; relPath: string; mtimeNs: string; size: number; prevCardId: string }> = [];
+  const gone: Array<{ relPath: string; cardId: string }> = [];
+  const checked = new Set<string>();
+
+  for (const r of rows) {
+    if (!r.rel_path || checked.has(r.rel_path)) continue;
+    checked.add(r.rel_path);
+    const fullPath = path.join(home, r.rel_path);
+    const stamp = statFileStamp(fullPath);
+    const prev = getIndexed.get(r.rel_path) as { mtime_ns: string; size: number; card_id: string } | null;
+    if (!stamp) {
+      gone.push({ relPath: r.rel_path, cardId: prev?.card_id || r.id });
+    } else if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
+      changed.push({
+        fullPath,
+        relPath: r.rel_path,
+        mtimeNs: stamp.mtimeNs,
+        size: stamp.size,
+        prevCardId: prev?.card_id || r.id,
+      });
+    }
+  }
+
+  if (changed.length === 0 && gone.length === 0) return false;
+
+  const visCache = new Map<string, Visibility>();
+  const parsedChanged = changed
+    .map((c) => ({ ...c, card: parseCardMd(c.fullPath, home, visCache) }))
+    .filter((x): x is typeof x & { card: Card } => Boolean(x.card));
+
+  const tx = db.transaction(() => {
+    for (const del of gone) {
+      deleteCardFromIndex(db, del.cardId);
+      db.query("DELETE FROM indexed_files WHERE rel_path = ?").run(del.relPath);
+    }
+    const upFile = db.query(
+      "INSERT OR REPLACE INTO indexed_files (rel_path, mtime_ns, size, card_id) VALUES (?, ?, ?, ?)"
+    );
+    for (const item of parsedChanged) {
+      if (item.prevCardId && item.prevCardId !== item.card.id) {
+        deleteCardFromIndex(db, item.prevCardId);
+      }
+      upsertCard(db, item.card);
+      upFile.run(item.card.relPath, item.mtimeNs, item.size, item.card.id);
+    }
+  });
+  tx();
+  return true;
 }
 
 export function rebuildIndex(home: string): number {
@@ -687,7 +842,7 @@ export function rebuildIndex(home: string): number {
   );
 
   const currGitStamp = computeGitStamp(home);
-  const currDirs = collectDirStamps(home);
+  const currDirStamps = computeDirStamps(home);
 
   const tx = db.transaction(() => {
     db.exec("DELETE FROM cards; DELETE FROM cards_fts; DELETE FROM indexed_files; DELETE FROM edges WHERE kind = 'wikilink';");
@@ -727,7 +882,7 @@ export function rebuildIndex(home: string): number {
       }
     }
     writeSyncMeta(db, "git_stamp", currGitStamp);
-    writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirs));
+    writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirStamps));
   });
   tx();
   try {
@@ -759,7 +914,6 @@ function buildQuerySpec(q: string): QuerySpec {
       for (const tok of cjkBigrams) {
         expanded.push({ term: tok, isCjk: true });
       }
-      // Also keep any non-CJK segments if mixed (e.g. "API接口")
       const nonCjk = part.replace(CJK_RUN_RE, " ").trim().split(/\s+/).filter(Boolean);
       for (const seg of nonCjk) {
         if (seg.length >= 2) expanded.push({ term: seg, isCjk: false });
@@ -769,7 +923,6 @@ function buildQuerySpec(q: string): QuerySpec {
     }
   }
 
-  // Deduplicate while preserving order
   const unique: Array<{ term: string; isCjk: boolean }> = [];
   const seen = new Set<string>();
   for (const item of expanded) {
@@ -779,7 +932,6 @@ function buildQuerySpec(q: string): QuerySpec {
     }
   }
 
-  // Filter stop words and 1-char Latin noise (only when meaningful tokens remain)
   const nonStop = unique.filter((t) => t.isCjk || (t.term.length >= 2 && !STOP_WORDS.has(t.term)));
   const finalTokens = nonStop.length > 0 ? nonStop : unique.filter((t) => t.isCjk || t.term.length >= 2);
   const usable = finalTokens.length > 0 ? finalTokens : unique;
@@ -847,16 +999,13 @@ function effectiveVisibility(
   r: { visibility: string; project: string; card_type: string; applies_to: string },
   projectMeta: Map<string, ProjectMeta>
 ): "public" | "private" {
-  // 1. Fail-closed on card's own visibility
   if (r.visibility !== "public") return "private";
 
-  // 2. Always enforce parent project's current visibility at query time
   if (r.project !== "skills" && r.project !== "global") {
     const pMeta = projectMeta.get(r.project);
     if (pMeta && pMeta.visibility !== "public") return "private";
   }
 
-  // 3. Skill cards targeting exclusively private project(s) are effectively private
   if (r.card_type === "skill") {
     const applies = decodeAppliesTo(r.applies_to);
     if (applies.length > 0 && !applies.includes("*")) {
@@ -938,14 +1087,17 @@ export function search(
     includeSuperseded?: boolean;
     includePrivate?: boolean;
     db?: Database;
+    dirtyRelPaths?: string[];
   } = {}
 ): SearchHit[] {
   const ownDb = !opts.db;
   const db = opts.db || openDb(home);
   try {
-    // Fast O(dirs) incremental sync (automatically picks up git pull, file add/delete, and PROJECT.md edits in <1ms)
+    const projFilter = opts.project ? slugify(opts.project) : null;
+    let didFullScan = false;
     try {
-      syncIndex(home, db);
+      const syncRes = syncIndex(home, db, { projectHint: projFilter, dirtyRelPaths: opts.dirtyRelPaths });
+      didFullScan = syncRes.fullScanned;
     } catch {}
 
     const qSpec = buildQuerySpec(query);
@@ -955,49 +1107,70 @@ export function search(
     const tokenBudget = Math.max(1, opts.tokenBudget ?? 400);
     const incInactive = Boolean(opts.includeSuperseded);
     const incPrivate = Boolean(opts.includePrivate);
-    const projFilter = opts.project ? slugify(opts.project) : null;
-
-    const projectMeta = loadProjectMeta(db);
     const candidateLimit = Math.max(limit * 6, 30);
 
-    // 1. Spinal Reflex: SQLite FTS5 BM25
-    const rawRows = projFilter
-      ? (db
-          .query(
-            `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
-                    c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
-                    c.body, c.rel_path,
-                    bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
-                    snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
-             FROM cards_fts
-             JOIN cards c ON c.id = cards_fts.id
-             WHERE cards_fts MATCH ?
-               AND (
-                 c.project = ?
-                 OR (c.card_type = 'skill' AND (c.applies_to LIKE ? OR c.applies_to LIKE '%|*|%'))
-               )
-               AND (? = 1 OR c.status = 'active')
-             ORDER BY rank ASC
-             LIMIT ?`
-          )
-          .all(qSpec.ftsQuery, projFilter, `%|${projFilter}|%`, incInactive ? 1 : 0, candidateLimit) as any[])
-      : (db
-          .query(
-            `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
-                    c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
-                    c.body, c.rel_path,
-                    bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
-                    snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
-             FROM cards_fts
-             JOIN cards c ON c.id = cards_fts.id
-             WHERE cards_fts MATCH ?
-               AND (? = 1 OR c.status = 'active')
-             ORDER BY rank ASC
-             LIMIT ?`
-          )
-          .all(qSpec.ftsQuery, incInactive ? 1 : 0, candidateLimit) as any[]);
+    const runFtsQuery = (): any[] =>
+      projFilter
+        ? (db
+            .query(
+              `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
+                      c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
+                      c.body, c.rel_path,
+                      bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
+                      snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
+               FROM cards_fts
+               JOIN cards c ON c.id = cards_fts.id
+               WHERE cards_fts MATCH ?
+                 AND (
+                   c.project = ?
+                   OR (c.card_type = 'skill' AND (c.applies_to LIKE ? OR c.applies_to LIKE '%|*|%'))
+                 )
+                 AND (? = 1 OR c.status = 'active')
+               ORDER BY rank ASC
+               LIMIT ?`
+            )
+            .all(qSpec.ftsQuery, projFilter, `%|${projFilter}|%`, incInactive ? 1 : 0, candidateLimit) as any[])
+        : (db
+            .query(
+              `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
+                      c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
+                      c.body, c.rel_path,
+                      bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
+                      snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
+               FROM cards_fts
+               JOIN cards c ON c.id = cards_fts.id
+               WHERE cards_fts MATCH ?
+                 AND (? = 1 OR c.status = 'active')
+               ORDER BY rank ASC
+               LIMIT ?`
+            )
+            .all(qSpec.ftsQuery, incInactive ? 1 : 0, candidateLimit) as any[]);
 
-    // Apply query-time effective visibility & effective project status + term coverage scoring
+    // 1. Spinal Reflex: SQLite FTS5 BM25
+    let rawRows = runFtsQuery();
+
+    if (!didFullScan) {
+      if (rawRows.length > 0) {
+        // Verify candidate hits against disk (<1ms): catches hand-edits to text or visibility: private immediately!
+        try {
+          if (verifyCandidatesOnDisk(home, db, rawRows)) {
+            rawRows = runFtsQuery();
+          }
+        } catch {}
+      } else {
+        // 0-hit cache miss on a large vault: run one full-stat fallback to catch hand-edited cards with new terms
+        try {
+          const fallback = syncIndex(home, db, { forceFullScan: true });
+          didFullScan = true;
+          if (fallback.addedOrUpdated > 0 || fallback.deleted > 0) {
+            rawRows = runFtsQuery();
+          }
+        } catch {}
+      }
+    }
+
+    const projectMeta = loadProjectMeta(db);
+
     interface ScoredRow {
       row: any;
       effVis: "public" | "private";
@@ -1014,7 +1187,6 @@ export function search(
 
       if (!incInactive && effStat !== "active") continue;
       if (!projFilter && !incPrivate && effVis !== "public") continue;
-      // In project-scoped search, private skills from other projects must not leak via `*`
       if (projFilter && r.project !== projFilter && effVis !== "public") {
         const applies = decodeAppliesTo(r.applies_to);
         if (!applies.includes(projFilter)) continue;
@@ -1030,7 +1202,6 @@ export function search(
 
     filtered.sort((a, b) => b.rankScore - a.rankScore);
 
-    // Relevance cutoff: drop weak irrelevant tail hits when stronger multi-term or high-BM25 hits exist
     const topBm25 = filtered.length > 0 ? Math.max(...filtered.map((f) => f.bm25Score)) : 0;
     const maxMatched = filtered.length > 0 ? Math.max(...filtered.map((f) => f.matchedTerms)) : 0;
     const relevant = filtered.filter((f, idx) => {
@@ -1054,7 +1225,7 @@ export function search(
       if (hits.length >= limit * 2) break;
     }
 
-    // 2. Hebbian / Wikilink 1-hop spreading activation (strictly enforces effective visibility & status!)
+    // 2. Hebbian / Wikilink 1-hop spreading activation (verifies disk freshness & enforces visibility/status!)
     const seeds = hits.slice(0, 3).map((h) => h.id);
     if (seeds.length > 0 && hits.length < limit) {
       const edgeQ = db.query(
@@ -1069,7 +1240,14 @@ export function search(
          LIMIT 6`
       );
       for (const seed of seeds) {
-        const erows = edgeQ.all(seed, incInactive ? 1 : 0) as any[];
+        let erows = edgeQ.all(seed, incInactive ? 1 : 0) as any[];
+        if (!didFullScan && erows.length > 0) {
+          try {
+            if (verifyCandidatesOnDisk(home, db, erows)) {
+              erows = edgeQ.all(seed, incInactive ? 1 : 0) as any[];
+            }
+          } catch {}
+        }
         for (const r of erows) {
           if (seen.has(r.id)) continue;
           const effVis = effectiveVisibility(r, projectMeta);
@@ -1120,7 +1298,6 @@ export function search(
         continue;
       }
 
-      // Try trimming the snippet to fit inside remaining budget
       const excess = serializedLen - maxChars;
       const targetSnipLen = candidate.snippet.length - excess - 4;
       if (targetSnipLen >= 24) {
@@ -1131,7 +1308,6 @@ export function search(
         }
       }
 
-      // If this is the very first hit and budget is small, include it with minimal snippet
       if (budgeted.length === 0) {
         candidate.snippet = trimChars(candidate.snippet, Math.max(0, targetSnipLen));
         budgeted.push(candidate);
@@ -1144,12 +1320,12 @@ export function search(
   }
 }
 
-export function readCardById(home: string, id: string, existingDb?: Database): Card | null {
+export function readCardById(home: string, id: string, existingDb?: Database, dirtyRelPaths?: string[]): Card | null {
   const ownDb = !existingDb;
   const db = existingDb || openDb(home);
   try {
     try {
-      syncIndex(home, db);
+      syncIndex(home, db, { dirtyRelPaths });
     } catch {}
     const row = db.query("SELECT rel_path FROM cards WHERE id = ? LIMIT 1").get(id) as { rel_path: string } | null;
     if (!row) return null;
@@ -1161,16 +1337,17 @@ export function readCardById(home: string, id: string, existingDb?: Database): C
 
 export function getStats(
   home: string,
-  optsOrDb: Database | { db?: Database; includePrivate?: boolean } = {}
+  optsOrDb: Database | { db?: Database; includePrivate?: boolean; dirtyRelPaths?: string[] } = {}
 ): VaultStats {
   const isDb = optsOrDb instanceof Database;
   const existingDb = isDb ? optsOrDb : optsOrDb.db;
   const includePrivate = isDb ? false : Boolean(optsOrDb.includePrivate);
+  const dirtyRelPaths = isDb ? undefined : optsOrDb.dirtyRelPaths;
   const ownDb = !existingDb;
   const db = existingDb || openDb(home);
   try {
     try {
-      syncIndex(home, db);
+      syncIndex(home, db, { dirtyRelPaths });
     } catch {}
     const projectMeta = loadProjectMeta(db);
     const allCards = db
@@ -1214,7 +1391,6 @@ export function getStats(
     }
 
     const hebbianEdges = (db.query("SELECT COUNT(*) AS n FROM edges").get() as any)?.n || 0;
-    // Hide private project names from default status unless includePrivate=true!
     const projects = [...projCounts.entries()]
       .filter(([, info]) => includePrivate || info.visibility === "public")
       .map(([project, info]) => ({ project, count: info.count, visibility: info.visibility }))

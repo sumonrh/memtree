@@ -28,6 +28,7 @@ export interface Card {
   author: string | null;
   body: string;
   relPath: string;
+  supersededMissing?: boolean;
 }
 
 export interface ProjectProfile {
@@ -130,17 +131,51 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
     name: "Database URL with credentials",
     re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:[^@\s/]+@[^\s/]+/i,
   },
-  {
-    name: "Hardcoded password or secret assignment",
-    re: /\b(?:password|passwd|db_pass(?:word)?|client_secret|api_secret|api_key|access_token|auth_token|secret_key)\s*(?:=|:)\s*["']?(?!\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true\b)[^\s"'`,;]{8,}["']?/i,
-  },
 ];
+
+const SECRET_ASSIGNMENT_RE =
+  /\b(?:password|passwd|db_pass(?:word)?|client_secret|api_secret|api_key|access_token|auth_token|secret_key)\s*(?:=|:)\s*(["']?)([^\s"'`,;]{8,})\1/gi;
+
+const PLACEHOLDER_VAL_RE =
+  /^(?:\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true|replace[_-]?me)/i;
+
+function looksLikeSecretValue(val: string): boolean {
+  if (val.length < 8 || PLACEHOLDER_VAL_RE.test(val)) return false;
+  // Ignore plain lowercase or Title-case English prose words (e.g. "refreshed", "encrypted", "Required")
+  if (/^[A-Za-z]+$/.test(val) && val.length < 24) return false;
+  // Ignore env-var-like ALL_CAPS identifiers (e.g. "MY_ACCESS_TOKEN")
+  if (/^[A-Z][A-Z0-9_]{7,}$/.test(val) && val.includes("_")) return false;
+  // Ignore URLs or file paths
+  if (/^(?:https?:\/\/|\/|\.\/)/.test(val)) return false;
+
+  const hasLower = /[a-z]/.test(val);
+  const hasUpper = /[A-Z]/.test(val);
+  const hasDigit = /[0-9]/.test(val);
+  const hasSymbol = /[^A-Za-z0-9]/.test(val);
+  const classes = Number(hasLower) + Number(hasUpper) + Number(hasDigit) + Number(hasSymbol);
+
+  // High-entropy hex/base64/token-like string (16+ chars with digits or 24+ mixed chars)
+  if (val.length >= 16 && /^[A-Za-z0-9+/=_-]+$/.test(val) && (hasDigit || (hasLower && hasUpper))) return true;
+  // Typical hardcoded password/secret: >= 2 character classes including a digit or symbol (or >= 3 classes)
+  if (classes >= 3) return true;
+  if (classes >= 2 && (hasDigit || hasSymbol)) return true;
+  return false;
+}
 
 export function detectSecrets(text: string): string[] {
   if (!text) return [];
   const hits: string[] = [];
   for (const p of SECRET_PATTERNS) {
     if (p.re.test(text)) hits.push(p.name);
+  }
+  SECRET_ASSIGNMENT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SECRET_ASSIGNMENT_RE.exec(text)) !== null) {
+    const val = m[2] || "";
+    if (looksLikeSecretValue(val)) {
+      hits.push("Hardcoded password or secret assignment");
+      break;
+    }
   }
   return hits;
 }
@@ -307,18 +342,39 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
+const REQUIRED_GITIGNORE_LINES = [
+  ".index/",
+  "MEMORY.md",
+  "projects/*/GOAL.md",
+  "inbox/queue.jsonl",
+  "inbox/*.tmp",
+  "inbox/.dream.lock",
+  ".env",
+  ".env.*",
+];
+
+export function ensureVaultGitignore(home: string): void {
+  const gitignore = path.join(home, ".gitignore");
+  if (!fs.existsSync(gitignore)) {
+    fs.writeFileSync(gitignore, REQUIRED_GITIGNORE_LINES.join("\n") + "\n", "utf8");
+    return;
+  }
+  try {
+    const raw = fs.readFileSync(gitignore, "utf8");
+    const existing = new Set(raw.split(/\r?\n/).map((l) => l.trim()));
+    const missing = REQUIRED_GITIGNORE_LINES.filter((l) => !existing.has(l));
+    if (missing.length > 0) {
+      const prefix = raw.endsWith("\n") || raw.length === 0 ? "" : "\n";
+      fs.appendFileSync(gitignore, prefix + missing.join("\n") + "\n", "utf8");
+    }
+  } catch {}
+}
+
 export function initVault(home: string): void {
   for (const sub of ["projects", "skills", "inbox", ".index"]) {
     fs.mkdirSync(path.join(home, sub), { recursive: true });
   }
-  const gitignore = path.join(home, ".gitignore");
-  if (!fs.existsSync(gitignore)) {
-    fs.writeFileSync(
-      gitignore,
-      ".index/\nMEMORY.md\nprojects/*/GOAL.md\ninbox/queue.jsonl\ninbox/*.tmp\ninbox/.dream.lock\n.env\n.env.*\n",
-      "utf8"
-    );
-  }
+  ensureVaultGitignore(home);
   const userMd = path.join(home, "USER.md");
   if (!fs.existsSync(userMd)) {
     fs.writeFileSync(
@@ -538,6 +594,11 @@ export function parseCardMd(fullPath: string, home: string, projVisCache?: Map<s
 
   if (!title) title = isProfileFile ? `${projSlug} Project Profile` : path.basename(fullPath, ".md");
   if (!id) id = isProfileFile ? `${projSlug}_profile` : `${projSlug}_${hashId(relPath)}`;
+  if (!updated) {
+    try {
+      updated = Math.floor(fs.statSync(fullPath).mtimeMs / 1000);
+    } catch {}
+  }
 
   return {
     id,
@@ -629,6 +690,7 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
   if (p.repoRemote) {
     lines.push(`repo_remote: ${encodeJsonScalar(p.repoRemote)}`);
   }
+  // Omit volatile `updated:` epoch so concurrent edits to different fields on two devices auto-merge cleanly in Git
   lines.push(
     `stack: ${encodeJsonList(p.stack)}`,
     `tools: ${encodeJsonList(p.tools)}`,
@@ -639,8 +701,7 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
     `skills: ${encodeJsonList(p.skills)}`,
     `next_step: ${encodeJsonScalar(p.nextStep)}`,
     `last_verified: ${p.lastVerified}`,
-    `last_commit: ${encodeJsonScalar(p.lastCommit)}`,
-    `updated: ${nowSecs()}`
+    `last_commit: ${encodeJsonScalar(p.lastCommit)}`
   );
   for (const fmLine of p.extraFrontmatter || []) {
     if (fmLine.trim()) lines.push(fmLine);
@@ -1812,7 +1873,10 @@ export function addCard(
   }
 
   if (card.supersedes) {
-    markCardStatus(home, card.supersedes, "superseded", projSlug);
+    const updatedOld = markCardStatus(home, card.supersedes, "superseded", projSlug);
+    if (!updatedOld) {
+      card.supersededMissing = true;
+    }
   }
   return card;
 }
@@ -2164,8 +2228,23 @@ function truncateToChars(text: string, maxChars: number, suffix = "…"): string
 }
 
 function buildGoalBlockForWake(home: string, project: string): string {
-  // Prefer live SQLite query (<0.5ms) so new & superseded decisions appear in wake immediately without needing dream or GOAL.md!
+  const projDir = path.join(home, "projects", project);
+  const diskCardNames: string[] = [];
+  if (fs.existsSync(projDir)) {
+    for (const ent of fs.readdirSync(projDir, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.endsWith(".md") && ent.name !== "PROJECT.md" && ent.name !== "GOAL.md") {
+        diskCardNames.push(ent.name);
+      }
+    }
+  }
+
+  // Prefer live SQLite query (<0.5ms) when DB is present and has the same file set as disk
   const fromDb = withReadonlyIndex(home, (db) => {
+    const dbFileCount = (
+      db
+        .query("SELECT COUNT(*) AS n FROM indexed_files WHERE rel_path LIKE ? AND rel_path != ?")
+        .get(`projects/${project}/%`, `projects/${project}/PROJECT.md`) as any
+    )?.n;
     const cnt = (
       db
         .query("SELECT COUNT(*) AS n FROM cards WHERE project = ? AND status = 'active' AND card_type != 'profile'")
@@ -2180,18 +2259,54 @@ function buildGoalBlockForWake(home: string, project: string): string {
          LIMIT 8`
       )
       .all(project) as Array<{ id: string; title: string; card_type: string }>;
-    return { cnt: Number(cnt || 0), rows };
+    return { dbFileCount: Number(dbFileCount || 0), cnt: Number(cnt || 0), rows };
   });
 
-  if (fromDb && fromDb.cnt > 0) {
-    let goal = `# ${project} — Recent Activity\n\nActive cards: ${fromDb.cnt}\n\n## Recent Highlights\n`;
-    for (const r of fromDb.rows) {
-      goal += `- [${r.card_type}] **${r.title}** (\`${r.id}\`)\n`;
+  if (fromDb && fromDb.dbFileCount === diskCardNames.length) {
+    if (fromDb.cnt > 0) {
+      let goal = `# ${project} — Recent Activity\n\nActive cards: ${fromDb.cnt}\n\n## Recent Highlights\n`;
+      for (const r of fromDb.rows) {
+        goal += `- [${r.card_type}] **${r.title}** (\`${r.id}\`)\n`;
+      }
+      return goal.trim();
     }
-    return goal.trim();
+    return "";
   }
 
-  const goalPath = path.join(home, "projects", project, "GOAL.md");
+  // Fresh clone or unsynced directory: read recent active cards directly from projects/<project>/
+  if (diskCardNames.length > 0) {
+    const visCache = new Map<string, Visibility>();
+    let candidatePaths = diskCardNames.map((n) => path.join(projDir, n));
+    if (candidatePaths.length > 40) {
+      candidatePaths = candidatePaths
+        .map((p) => {
+          let m = 0;
+          try {
+            m = fs.statSync(p).mtimeMs;
+          } catch {}
+          return { p, m };
+        })
+        .sort((a, b) => b.m - a.m)
+        .slice(0, 24)
+        .map((x) => x.p);
+    }
+    const parsed: Card[] = [];
+    for (const full of candidatePaths) {
+      const c = parseCardMd(full, home, visCache);
+      if (c && c.status === "active") parsed.push(c);
+    }
+    parsed.sort((a, b) => b.updated - a.updated);
+    if (parsed.length > 0) {
+      const activeTotal = diskCardNames.length > 40 ? diskCardNames.length : parsed.length;
+      let goal = `# ${project} — Recent Activity\n\nActive cards: ${activeTotal}\n\n## Recent Highlights\n`;
+      for (const c of parsed.slice(0, 8)) {
+        goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;
+      }
+      return goal.trim();
+    }
+  }
+
+  const goalPath = path.join(projDir, "GOAL.md");
   if (fs.existsSync(goalPath)) {
     return fs.readFileSync(goalPath, "utf8").trim();
   }

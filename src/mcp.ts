@@ -189,6 +189,7 @@ const TOOLS = [
 export async function serveStdio(home: string): Promise<void> {
   vault.initVault(home);
   const db = idx.openDb(home);
+  const watcher = idx.startVaultWatcher(home);
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   let sessionAuthor: string | null = process.env.MEMTREE_AUTHOR?.trim() || null;
 
@@ -196,58 +197,69 @@ export async function serveStdio(home: string): Promise<void> {
     process.stdout.write(JSON.stringify(obj) + "\n");
   };
 
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let req: any;
-    try {
-      req = JSON.parse(trimmed);
-    } catch (e: any) {
-      send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${e.message}` } });
-      continue;
-    }
-
-    if (req.id === undefined) continue;
-    const method = req.method || "";
-    const params = req.params || {};
-
-    if (method === "initialize") {
-      const clientName = typeof params?.clientInfo?.name === "string" ? params.clientInfo.name.trim() : "";
-      if (clientName && !sessionAuthor) {
-        sessionAuthor = clientName;
-      }
-      send({
-        jsonrpc: "2.0",
-        id: req.id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "memtree", version: VERSION },
-        },
-      });
-    } else if (method === "ping") {
-      send({ jsonrpc: "2.0", id: req.id, result: {} });
-    } else if (method === "tools/list") {
-      send({ jsonrpc: "2.0", id: req.id, result: { tools: TOOLS } });
-    } else if (method === "tools/call") {
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let req: any;
       try {
-        const text = dispatch(home, db, params.name, params.arguments || {}, sessionAuthor);
-        send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }] } });
+        req = JSON.parse(trimmed);
       } catch (e: any) {
+        send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${e.message}` } });
+        continue;
+      }
+
+      if (req.id === undefined) continue;
+      const method = req.method || "";
+      const params = req.params || {};
+
+      if (method === "initialize") {
+        const clientName = typeof params?.clientInfo?.name === "string" ? params.clientInfo.name.trim() : "";
+        if (clientName && !sessionAuthor) {
+          sessionAuthor = clientName;
+        }
         send({
           jsonrpc: "2.0",
           id: req.id,
-          result: { isError: true, content: [{ type: "text", text: `Error: ${e.message}` }] },
+          result: {
+            protocolVersion: "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: { name: "memtree", version: VERSION },
+          },
         });
+      } else if (method === "ping") {
+        send({ jsonrpc: "2.0", id: req.id, result: {} });
+      } else if (method === "tools/list") {
+        send({ jsonrpc: "2.0", id: req.id, result: { tools: TOOLS } });
+      } else if (method === "tools/call") {
+        try {
+          const text = dispatch(home, db, watcher, params.name, params.arguments || {}, sessionAuthor);
+          send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }] } });
+        } catch (e: any) {
+          send({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { isError: true, content: [{ type: "text", text: `Error: ${e.message}` }] },
+          });
+        }
+      } else {
+        send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
-    } else {
-      send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `Method not found: ${method}` } });
     }
+  } finally {
+    watcher.close();
+    db.close();
   }
-  db.close();
 }
 
-function dispatch(home: string, db: any, name: string, args: any, sessionAuthor: string | null): string {
+function dispatch(
+  home: string,
+  db: any,
+  watcher: idx.VaultWatcher,
+  name: string,
+  args: any,
+  sessionAuthor: string | null
+): string {
   switch (name) {
     case "memtree_search": {
       const hits = idx.search(home, String(args.query || ""), {
@@ -257,6 +269,7 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         includeSuperseded: Boolean(args.include_superseded),
         includePrivate: Boolean(args.include_private),
         db,
+        dirtyRelPaths: watcher.drainDirty(),
       });
       return JSON.stringify(hits, null, 2);
     }
@@ -283,7 +296,6 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         nextStep: args.next_step,
         lastVerified: args.last_verified,
         notes: args.notes,
-        // Secret scanning is always enforced over MCP
       });
       const pCard = vault.parseCardMd(path.join(home, "projects", prof.project, "PROJECT.md"), home);
       if (pCard) idx.upsertCard(db, pCard, home);
@@ -292,6 +304,7 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
     case "memtree_add": {
       const visibility = args.visibility !== undefined ? vault.validateVisibility(args.visibility) : undefined;
       const author = args.author !== undefined ? String(args.author) : sessionAuthor;
+      const supersedes = args.supersedes ? String(args.supersedes) : null;
       const card = vault.addCard(home, {
         project: String(args.project || "global"),
         title: String(args.title || "Untitled"),
@@ -299,7 +312,7 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         body: String(args.body || ""),
         tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
         visibility,
-        supersedes: args.supersedes ? String(args.supersedes) : null,
+        supersedes,
         appliesTo: Array.isArray(args.applies_to) ? args.applies_to.map(String) : [],
         skillPath: args.path ? String(args.path) : null,
         triggerWhen: args.trigger ? String(args.trigger) : null,
@@ -308,7 +321,11 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         author,
       });
       idx.upsertCard(db, card, home);
-      return JSON.stringify({ saved: card.id, path: card.relPath, author: card.author }, null, 2);
+      const out: Record<string, unknown> = { saved: card.id, path: card.relPath, author: card.author };
+      if (card.supersededMissing && supersedes) {
+        out.warning = `Superseded card ID "${supersedes}" was not found.`;
+      }
+      return JSON.stringify(out, null, 2);
     }
     case "memtree_edit": {
       const id = String(args.id || "");
@@ -339,12 +356,16 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
       idx.deleteCardFromIndex(db, res.id, home, res.relPath);
       return JSON.stringify({ deleted: res.id, path: res.relPath }, null, 2);
     }
-    case "memtree_wake":
+    case "memtree_wake": {
+      try {
+        idx.syncIndex(home, db, { projectHint: args.project, dirtyRelPaths: watcher.drainDirty() });
+      } catch {}
       return vault.wakeContext(home, {
         project: args.project,
         cwd: args.cwd,
         budget: args.budget ?? 600,
       });
+    }
     case "memtree_scan": {
       const visibility = args.visibility !== undefined ? vault.validateVisibility(args.visibility) : undefined;
       const report = vault.scanRepo(home, String(args.repo_path || ""), {
@@ -360,7 +381,7 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
       return JSON.stringify(report, null, 2);
     }
     case "memtree_read": {
-      const c = idx.readCardById(home, String(args.id || ""), db);
+      const c = idx.readCardById(home, String(args.id || ""), db, watcher.drainDirty());
       if (!c) throw new Error(`Card not found: ${args.id}`);
       return JSON.stringify(c, null, 2);
     }
@@ -373,11 +394,15 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
     }
     case "memtree_dream": {
       const res = vault.runDream(home, { scanRepos: Boolean(args.scan_repos) });
-      const synced = idx.syncIndex(home, db);
+      const synced = idx.syncIndex(home, db, { dirtyRelPaths: watcher.drainDirty() });
       return JSON.stringify({ ...res, synced }, null, 2);
     }
     case "memtree_status":
-      return JSON.stringify(idx.getStats(home, { db, includePrivate: Boolean(args.include_private) }), null, 2);
+      return JSON.stringify(
+        idx.getStats(home, { db, includePrivate: Boolean(args.include_private), dirtyRelPaths: watcher.drainDirty() }),
+        null,
+        2
+      );
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

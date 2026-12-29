@@ -27,6 +27,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+is_generated_cache_path() {
+  local p="$1"
+  [[ "$p" == "MEMORY.md" || "$p" =~ ^projects/[^/]+/GOAL\.md$ ]]
+}
+
 assert_no_git_conflicts() {
   local repo="$1"
   for marker in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD; do
@@ -51,6 +56,42 @@ assert_no_conflict_markers() {
   done < <(find "$repo" -path "$repo/.git" -prune -o -path "$repo/.index" -prune -o -type f -name '*.md' -print0)
 }
 
+untrack_legacy_generated_caches() {
+  local repo="$1"
+  local tracked
+  tracked="$(git -C "$repo" ls-files -- 'MEMORY.md' 'projects/*/GOAL.md' 2>/dev/null || true)"
+  if [[ -n "$tracked" ]]; then
+    while IFS= read -r rel; do
+      [[ -n "$rel" ]] && git -C "$repo" rm -q --cached --ignore-unmatch -- "$rel"
+    done <<< "$tracked"
+  fi
+}
+
+try_resolve_generated_cache_only_conflicts() {
+  local repo="$1"
+  local step=0
+  while [[ $step -lt 20 ]]; do
+    step=$((step + 1))
+    local unmerged
+    unmerged="$(git -C "$repo" diff --name-only --diff-filter=U 2>/dev/null || true)"
+    [[ -z "$unmerged" ]] && return 1
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      if ! is_generated_cache_path "$f"; then
+        return 1
+      fi
+    done <<< "$unmerged"
+    # All conflicted files are generated caches (MEMORY.md / projects/*/GOAL.md) from a pre-migration vault
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && git -C "$repo" rm -q --cached --ignore-unmatch -- "$f"
+    done <<< "$unmerged"
+    if GIT_EDITOR=true git -C "$repo" rebase --continue >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 IS_GIT_REPO=0
 if [[ "$PUSH_GIT" -eq 1 && -d "$HOME_DIR/.git" ]]; then
   IS_GIT_REPO=1
@@ -67,19 +108,27 @@ if [[ "$IS_GIT_REPO" -eq 1 ]]; then
   assert_no_git_conflicts "$HOME_DIR"
   assert_no_conflict_markers "$HOME_DIR"
 
+  # Migrate legacy vaults that previously tracked generated MEMORY.md / projects/*/GOAL.md in Git
+  untrack_legacy_generated_caches "$HOME_DIR"
+
   CHANGES="$(git -C "$HOME_DIR" status --porcelain)"
   if [[ -n "$CHANGES" ]]; then
     git -C "$HOME_DIR" add -A
-    STAMP="$(date '+%Y-%m-%d %H:%M')"
-    git -C "$HOME_DIR" commit -m "memtree dream sync ($STAMP)"
+    untrack_legacy_generated_caches "$HOME_DIR"
+    if [[ -n "$(git -C "$HOME_DIR" diff --cached --name-only)" ]]; then
+      STAMP="$(date '+%Y-%m-%d %H:%M')"
+      git -C "$HOME_DIR" commit -m "memtree dream sync ($STAMP)"
+    fi
   fi
 
   if git -C "$HOME_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
-    # Pull onto a clean committed tree (no --autostash) and abort cleanly on any conflict
+    # Pull onto a clean committed tree (no --autostash); auto-migrate ONLY generated cache conflicts, abort any real conflict
     if ! git -C "$HOME_DIR" pull --rebase; then
-      git -C "$HOME_DIR" rebase --abort >/dev/null 2>&1 || true
-      echo "Error: git pull --rebase conflicted or failed; aborted rebase cleanly. Resolve manually." >&2
-      exit 1
+      if ! try_resolve_generated_cache_only_conflicts "$HOME_DIR"; then
+        git -C "$HOME_DIR" rebase --abort >/dev/null 2>&1 || true
+        echo "Error: git pull --rebase conflicted or failed; aborted rebase cleanly. Resolve manually." >&2
+        exit 1
+      fi
     fi
     assert_no_git_conflicts "$HOME_DIR"
     assert_no_conflict_markers "$HOME_DIR"

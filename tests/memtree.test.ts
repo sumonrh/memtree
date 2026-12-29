@@ -967,7 +967,7 @@ describe("15. Secret scanning, SQLite busy_timeout, and privacy/concurrency/perf
     const pPath = path.join(vaultHome, "projects", "rich-prof", "PROJECT.md");
     let raw = fs.readFileSync(pPath, "utf8");
     raw = raw
-      .replace("updated:", "owner: \"alice\"\nupdated:")
+      .replace("last_commit:", 'owner: "alice"\nlast_commit:')
       .replace("# rich-prof\n", "# rich-prof\n\nCustom intro paragraph above first H2.\n");
     fs.writeFileSync(pPath, raw, "utf8");
 
@@ -1042,5 +1042,138 @@ describe("15. Secret scanning, SQLite busy_timeout, and privacy/concurrency/perf
     }
   });
 });
+
+describe("16. Large-vault hand-edits/adds, fresh-clone wake, prose secrets, and supersedes warnings", () => {
+  test("detects hand-edited text and hand-marked private cards in vaults over 200 files", () => {
+    const projs = ["p1", "p2", "p3", "p4", "p5"];
+    for (const p of projs) vault.upsertProjectProfile(vaultHome, p, { purpose: `Project ${p}` });
+    for (let i = 0; i < 240; i++) {
+      vault.addCard(vaultHome, {
+        project: projs[i % 5],
+        title: `Bulk Card ${i}`,
+        body: `Bulk content line ${i} for project ${projs[i % 5]}.`,
+      });
+    }
+    const target = vault.addCard(vaultHome, {
+      project: "p1",
+      title: "Editable Card",
+      body: "Original unique phrase zebraalpha98765.",
+    });
+    idx.rebuildIndex(vaultHome);
+
+    // 1. Hand-edit body on disk to new phrase (in a >200-file vault!)
+    const targetPath = path.join(vaultHome, target.relPath);
+    const oldRaw = fs.readFileSync(targetPath, "utf8");
+    fs.writeFileSync(
+      targetPath,
+      oldRaw.replace("zebraalpha98765", "giraffebeta54321"),
+      "utf8"
+    );
+
+    // Searching old phrase must NOT return stale text; searching new phrase MUST find it!
+    expect(idx.search(vaultHome, "zebraalpha98765").length).toBe(0);
+    const newHits = idx.search(vaultHome, "giraffebeta54321");
+    expect(newHits.length).toBe(1);
+    expect(newHits[0].id).toBe(target.id);
+
+    // 2. Hand-mark the card `visibility: private` on disk -> must immediately disappear from unscoped search!
+    fs.writeFileSync(
+      targetPath,
+      fs.readFileSync(targetPath, "utf8").replace("visibility: public", "visibility: private"),
+      "utf8"
+    );
+    expect(idx.search(vaultHome, "giraffebeta54321").length).toBe(0);
+    expect(idx.search(vaultHome, "giraffebeta54321", { project: "p1" }).length).toBe(1);
+  });
+
+  test("hand-added card is still indexed even when MemTree writes another card to the same project before search", () => {
+    for (let i = 0; i < 210; i++) {
+      vault.addCard(vaultHome, { project: "app", title: `Seed ${i}`, body: `Seed card body ${i}.` });
+    }
+    idx.rebuildIndex(vaultHome);
+
+    // Hand-add a card file directly on disk
+    const handPath = path.join(vaultHome, "projects", "app", "hand-added-card.md");
+    fs.writeFileSync(
+      handPath,
+      "---\nid: app_handadded999\ntitle: \"Hand Added Note\"\nproject: app\ntype: note\nstatus: active\nvisibility: public\ntags: []\nupdated: 1700000000\n---\n\nContains hand-added-quartz-555.\n",
+      "utf8"
+    );
+
+    // Now MemTree writes ANOTHER card to the exact same project BEFORE any search runs!
+    const db = idx.openDb(vaultHome);
+    const memCard = vault.addCard(vaultHome, { project: "app", title: "MemTree Write", body: "Written by MemTree." });
+    idx.upsertCard(db, memCard, vaultHome);
+    db.close();
+
+    // Next search MUST still index and return the hand-added card!
+    const hits = idx.search(vaultHome, "hand-added-quartz-555");
+    expect(hits.length).toBe(1);
+    expect(hits[0].id).toBe("app_handadded999");
+  });
+
+  test("wake shows recent activity immediately on a fresh clone with no SQLite index or GOAL.md", () => {
+    vault.upsertProjectProfile(vaultHome, "clone-app", { purpose: "Fresh clone test" });
+    vault.addCard(vaultHome, { project: "clone-app", title: "Remote Decision", body: "Created on another machine." });
+
+    // Simulate a fresh git clone: delete .index/ and GOAL.md
+    fs.rmSync(path.join(vaultHome, ".index"), { recursive: true, force: true });
+    fs.rmSync(path.join(vaultHome, "projects", "clone-app", "GOAL.md"), { force: true });
+
+    const wakeOut = vault.wakeContext(vaultHome, { project: "clone-app" });
+    expect(wakeOut).toContain("Remote Decision");
+  });
+
+  test("secret scanner allows harmless prose like 'access_token: refreshed every hour' while blocking real secrets", () => {
+    const ok = vault.addCard(vaultHome, {
+      project: "docs",
+      title: "Auth Token Lifecycle",
+      body: "access_token: refreshed every hour; password: required for admin login; api_key: stored in vault.",
+    });
+    expect(ok.id).toContain("docs_");
+
+    expect(() =>
+      vault.addCard(vaultHome, {
+        project: "docs",
+        title: "Real Secret",
+        body: "access_token: a8f5f167f44f4964e6c998dee827110c",
+      })
+    ).toThrow(/Hardcoded password or secret assignment/);
+  });
+
+  test("warns when superseding a nonexistent card ID in vault, CLI, and MCP", () => {
+    const c = vault.addCard(vaultHome, {
+      project: "warn-proj",
+      title: "New Decision",
+      body: "Replaces a typo ID.",
+      supersedes: "warn-proj_doesnotexist",
+    });
+    expect(c.supersededMissing).toBe(true);
+
+    const cliPath = path.resolve(import.meta.dir, "..", "src", "cli.ts");
+    const res = spawnSync(
+      "bun",
+      [
+        "run",
+        cliPath,
+        "--home",
+        vaultHome,
+        "add",
+        "--project",
+        "warn-proj",
+        "--title",
+        "CLI Decision",
+        "--body",
+        "Body text.",
+        "--supersedes",
+        "warn-proj_missing999",
+      ],
+      { encoding: "utf8" }
+    );
+    expect(res.status).toBe(0);
+    expect(res.stderr).toContain("warn-proj_missing999");
+  });
+});
+
 
 

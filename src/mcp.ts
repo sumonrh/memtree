@@ -9,11 +9,11 @@ const TOOLS = [
   {
     name: "memtree_search",
     description:
-      "Fast (<15ms) token-budgeted search across MemTree using SQLite FTS5 BM25 + Hebbian/wikilink associative expansion. Respects visibility isolation (hides private projects in unscoped search unless include_private=true) and filters out superseded/paused/archived entries by default.",
+      "Fast (<15ms) token-budgeted search across MemTree using SQLite FTS5 BM25 + Hebbian/wikilink associative expansion. Auto-syncs changed Markdown files, enforces project-level visibility isolation at query time, and filters out superseded/paused/archived entries by default.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Search query" },
+        query: { type: "string", description: "Search query (Unicode/CJK/C++/C# supported)" },
         project: { type: "string", description: "Optional project branch filter (also matches mapped skills)" },
         limit: { type: "integer", description: "Max results (default 6)" },
         budget: { type: "integer", description: "Max token budget (default 400)" },
@@ -26,7 +26,7 @@ const TOOLS = [
   {
     name: "memtree_profile",
     description:
-      "Create or partially update a pinned project identity profile (projects/<project>/PROJECT.md). Machine-local repo_path is stored in gitignored .index/local_paths.json so PROJECT.md stays portable across OSes. Never overwritten by memtree_dream.",
+      "Create or partially update a pinned project identity profile (projects/<project>/PROJECT.md). Preserves hand-written ## sections and last_verified unless explicitly updated. Machine-local repo_path stays in gitignored .index/local_paths.json; normalized repo_remote provides unique cross-machine identity.",
     inputSchema: {
       type: "object",
       properties: {
@@ -35,7 +35,8 @@ const TOOLS = [
         status: { type: "string", enum: ["active", "paused", "archived"] },
         visibility: { type: "string", enum: ["public", "private"], description: "Private projects are excluded from MEMORY.md trunk and unscoped search" },
         milestone: { type: "string", description: "Current milestone" },
-        repo_path: { type: "string", description: "Local repository path (stored machine-locally; portable repo_name saved in PROJECT.md)" },
+        repo_path: { type: "string", description: "Local repository path (stored machine-locally; portable repo_name and repo_remote saved in PROJECT.md)" },
+        repo_remote: { type: "string", description: "Optional Git origin remote URL" },
         stack: { type: "array", items: { type: "string" } },
         tools: { type: "array", items: { type: "string" } },
         entry_points: { type: "array", items: { type: "string" } },
@@ -47,6 +48,7 @@ const TOOLS = [
         next_step: { type: "string" },
         last_verified: { type: "string", description: "YYYY-MM-DD" },
         notes: { type: "string" },
+        allow_secrets: { type: "boolean", description: "Override built-in secret scanner (default false)" },
       },
       required: ["project"],
     },
@@ -54,7 +56,7 @@ const TOOLS = [
   {
     name: "memtree_add",
     description:
-      "Save a clean Markdown memory card (decision, fix, goal, note, or canonical skill in skills/). Skill cards support applies_to, path, trigger, version, and last_verified.",
+      "Save a clean Markdown memory card (decision, fix, goal, note, or canonical skill in skills/). Records author, scans for accidental secrets, updates superseded cards and wake immediately.",
     inputSchema: {
       type: "object",
       properties: {
@@ -70,19 +72,58 @@ const TOOLS = [
         trigger: { type: "string", description: "When the agent should load/use this skill" },
         version: { type: "string" },
         last_verified: { type: "string", description: "YYYY-MM-DD verification date" },
+        author: { type: "string", description: "Agent or user name that wrote this memory (defaults to MCP clientInfo.name)" },
+        allow_secrets: { type: "boolean", description: "Override built-in secret scanner (default false)" },
       },
       required: ["project", "title", "body"],
     },
   },
   {
+    name: "memtree_edit",
+    description:
+      "Edit an existing memory card by ID (title, body, type, status, visibility, tags, skill metadata, author) and immediately update the index and GOAL.md.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "ID of the memory card to edit" },
+        title: { type: "string" },
+        type: { type: "string" },
+        status: { type: "string", enum: ["active", "paused", "archived", "superseded"] },
+        visibility: { type: "string", enum: ["public", "private"] },
+        body: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        applies_to: { type: "array", items: { type: "string" } },
+        path: { type: "string" },
+        trigger: { type: "string" },
+        version: { type: "string" },
+        last_verified: { type: "string" },
+        author: { type: "string" },
+        allow_secrets: { type: "boolean", description: "Override built-in secret scanner (default false)" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "memtree_delete",
+    description:
+      "Delete a bad, obsolete, or erroneous memory card by ID from disk and SQLite index (refuses to delete PROJECT.md profiles).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "ID of the memory card to delete" },
+      },
+      required: ["id"],
+    },
+  },
+  {
     name: "memtree_wake",
     description:
-      "Token-budgeted, identity-first wake-up context: USER.md + MEMORY.md trunk (public projects only) + pinned PROJECT.md + Drift Alerts + Mapped Canonical Skills + GOAL.md highlights.",
+      "Strictly token-budgeted, identity-first wake-up context: USER.md + MEMORY.md trunk (public projects only) + pinned PROJECT.md + Drift Alerts + Mapped Canonical Skills + GOAL.md highlights.",
     inputSchema: {
       type: "object",
       properties: {
         project: { type: "string", description: "Optional active project branch" },
-        cwd: { type: "string", description: "Optional working directory to auto-resolve project branch" },
+        cwd: { type: "string", description: "Optional working directory to auto-resolve project branch (via local path or Git remote)" },
         budget: { type: "integer", description: "Max token budget (default 600)" },
       },
     },
@@ -90,14 +131,15 @@ const TOOLS = [
   {
     name: "memtree_scan",
     description:
-      "Zero-ML bidirectional manifest & git HEAD scanner (<20ms). Detects added/removed stack, tools, commands, local skills, and moved git HEAD; persists drift for wake; optionally bootstraps (init_profile) or updates manifest-derived fields (apply).",
+      "Zero-ML bidirectional manifest & git scanner (<20ms). Detects added/removed stack, tools, commands (bun/pnpm/yarn/npm/cargo/go/python), local skills, and significant git drift; preserves custom build/test commands on apply.",
     inputSchema: {
       type: "object",
       properties: {
         repo_path: { type: "string", description: "Path to the local repository" },
         project: { type: "string", description: "Optional project branch slug" },
+        visibility: { type: "string", enum: ["public", "private"], description: "Optional visibility when bootstrapping with init_profile" },
         init_profile: { type: "boolean", description: "Create PROJECT.md if missing (default false)" },
-        apply: { type: "boolean", description: "Apply detected manifest/git changes to PROJECT.md while preserving curated fields (default false)" },
+        apply: { type: "boolean", description: "Apply detected manifest/git changes to PROJECT.md while preserving curated fields and custom commands (default false)" },
       },
       required: ["repo_path"],
     },
@@ -119,6 +161,8 @@ const TOOLS = [
       properties: {
         project: { type: "string" },
         text: { type: "string" },
+        author: { type: "string" },
+        allow_secrets: { type: "boolean" },
       },
       required: ["project", "text"],
     },
@@ -126,7 +170,7 @@ const TOOLS = [
   {
     name: "memtree_dream",
     description:
-      "Run Dreams consolidation: digest inbox queue, refresh MEMORY.md (excluding private projects) & GOAL.md (preserving PROJECT.md), optionally scan repos for drift, and rebuild SQLite FTS5 index.",
+      "Run Dreams consolidation: atomically digest inbox queue, refresh MEMORY.md (excluding private projects) & GOAL.md (preserving PROJECT.md), optionally scan repos for drift, and rebuild SQLite FTS5 index.",
     inputSchema: {
       type: "object",
       properties: {
@@ -145,6 +189,7 @@ export async function serveStdio(home: string): Promise<void> {
   vault.initVault(home);
   const db = idx.openDb(home);
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let sessionAuthor: string | null = process.env.MEMTREE_AUTHOR?.trim() || null;
 
   const send = (obj: unknown) => {
     process.stdout.write(JSON.stringify(obj) + "\n");
@@ -166,6 +211,10 @@ export async function serveStdio(home: string): Promise<void> {
     const params = req.params || {};
 
     if (method === "initialize") {
+      const clientName = typeof params?.clientInfo?.name === "string" ? params.clientInfo.name.trim() : "";
+      if (clientName && !sessionAuthor) {
+        sessionAuthor = clientName;
+      }
       send({
         jsonrpc: "2.0",
         id: req.id,
@@ -181,7 +230,7 @@ export async function serveStdio(home: string): Promise<void> {
       send({ jsonrpc: "2.0", id: req.id, result: { tools: TOOLS } });
     } else if (method === "tools/call") {
       try {
-        const text = dispatch(home, db, params.name, params.arguments || {});
+        const text = dispatch(home, db, params.name, params.arguments || {}, sessionAuthor);
         send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }] } });
       } catch (e: any) {
         send({
@@ -197,7 +246,7 @@ export async function serveStdio(home: string): Promise<void> {
   db.close();
 }
 
-function dispatch(home: string, db: any, name: string, args: any): string {
+function dispatch(home: string, db: any, name: string, args: any, sessionAuthor: string | null): string {
   switch (name) {
     case "memtree_search": {
       const hits = idx.search(home, String(args.query || ""), {
@@ -213,12 +262,15 @@ function dispatch(home: string, db: any, name: string, args: any): string {
     case "memtree_profile": {
       const proj = String(args.project || "");
       if (!proj) throw new Error("Missing project");
+      const status = args.status !== undefined ? vault.validateProjectStatus(args.status) : undefined;
+      const visibility = args.visibility !== undefined ? vault.validateVisibility(args.visibility) : undefined;
       const prof = vault.upsertProjectProfile(home, proj, {
         purpose: args.purpose,
-        status: args.status,
-        visibility: args.visibility,
+        status,
+        visibility,
         milestone: args.milestone,
         repoPath: args.repo_path,
+        repoRemote: args.repo_remote,
         stack: Array.isArray(args.stack) ? args.stack.map(String) : undefined,
         tools: Array.isArray(args.tools) ? args.tools.map(String) : undefined,
         entryPoints: Array.isArray(args.entry_points) ? args.entry_points.map(String) : undefined,
@@ -230,28 +282,63 @@ function dispatch(home: string, db: any, name: string, args: any): string {
         nextStep: args.next_step,
         lastVerified: args.last_verified,
         notes: args.notes,
+        allowSecrets: Boolean(args.allow_secrets),
       });
       const pCard = vault.parseCardMd(path.join(home, "projects", prof.project, "PROJECT.md"), home);
-      if (pCard) idx.upsertCard(db, pCard);
+      if (pCard) idx.upsertCard(db, pCard, home);
       return JSON.stringify({ saved: `projects/${prof.project}/PROJECT.md`, profile: prof }, null, 2);
     }
     case "memtree_add": {
+      const visibility = args.visibility !== undefined ? vault.validateVisibility(args.visibility) : undefined;
+      const author = args.author !== undefined ? String(args.author) : sessionAuthor;
       const card = vault.addCard(home, {
         project: String(args.project || "global"),
         title: String(args.title || "Untitled"),
         cardType: String(args.type || "note"),
         body: String(args.body || ""),
         tags: Array.isArray(args.tags) ? args.tags.map(String) : [],
-        visibility: args.visibility,
+        visibility,
         supersedes: args.supersedes ? String(args.supersedes) : null,
         appliesTo: Array.isArray(args.applies_to) ? args.applies_to.map(String) : [],
         skillPath: args.path ? String(args.path) : null,
         triggerWhen: args.trigger ? String(args.trigger) : null,
         version: args.version ? String(args.version) : null,
         lastVerified: args.last_verified ? String(args.last_verified) : null,
+        author,
+        allowSecrets: Boolean(args.allow_secrets),
       });
-      idx.upsertCard(db, card);
-      return JSON.stringify({ saved: card.id, path: card.relPath }, null, 2);
+      idx.upsertCard(db, card, home);
+      return JSON.stringify({ saved: card.id, path: card.relPath, author: card.author }, null, 2);
+    }
+    case "memtree_edit": {
+      const id = String(args.id || "");
+      if (!id) throw new Error("Missing id");
+      const status = args.status !== undefined ? vault.validateCardStatus(args.status) : undefined;
+      const visibility = args.visibility !== undefined ? vault.validateVisibility(args.visibility) : undefined;
+      const updated = vault.editCard(home, id, {
+        title: args.title !== undefined ? String(args.title) : undefined,
+        cardType: args.type !== undefined ? String(args.type) : undefined,
+        status,
+        visibility,
+        body: args.body !== undefined ? String(args.body) : undefined,
+        tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+        appliesTo: Array.isArray(args.applies_to) ? args.applies_to.map(String) : undefined,
+        skillPath: args.path !== undefined ? String(args.path) : undefined,
+        triggerWhen: args.trigger !== undefined ? String(args.trigger) : undefined,
+        version: args.version !== undefined ? String(args.version) : undefined,
+        lastVerified: args.last_verified !== undefined ? String(args.last_verified) : undefined,
+        author: args.author !== undefined ? String(args.author) : undefined,
+        allowSecrets: Boolean(args.allow_secrets),
+      });
+      idx.upsertCard(db, updated, home);
+      return JSON.stringify({ updated: updated.id, path: updated.relPath, status: updated.status }, null, 2);
+    }
+    case "memtree_delete": {
+      const id = String(args.id || "");
+      if (!id) throw new Error("Missing id");
+      const res = vault.deleteCard(home, id);
+      idx.deleteCardFromIndex(db, res.id);
+      return JSON.stringify({ deleted: res.id, path: res.relPath }, null, 2);
     }
     case "memtree_wake":
       return vault.wakeContext(home, {
@@ -260,32 +347,39 @@ function dispatch(home: string, db: any, name: string, args: any): string {
         budget: args.budget ?? 600,
       });
     case "memtree_scan": {
+      const visibility = args.visibility !== undefined ? vault.validateVisibility(args.visibility) : undefined;
       const report = vault.scanRepo(home, String(args.repo_path || ""), {
         project: args.project,
+        visibility,
         initProfile: Boolean(args.init_profile),
         apply: Boolean(args.apply),
       });
       if (report.profileCreated || report.profileApplied) {
         const pCard = vault.parseCardMd(path.join(home, "projects", report.project, "PROJECT.md"), home);
-        if (pCard) idx.upsertCard(db, pCard);
+        if (pCard) idx.upsertCard(db, pCard, home);
       }
       return JSON.stringify(report, null, 2);
     }
     case "memtree_read": {
-      const c = idx.readCardById(home, String(args.id || ""));
+      const c = idx.readCardById(home, String(args.id || ""), db);
       if (!c) throw new Error(`Card not found: ${args.id}`);
       return JSON.stringify(c, null, 2);
     }
-    case "memtree_inbox":
-      vault.appendInbox(home, String(args.project || "global"), String(args.text || ""));
+    case "memtree_inbox": {
+      const author = args.author !== undefined ? String(args.author) : sessionAuthor;
+      vault.appendInbox(home, String(args.project || "global"), String(args.text || ""), {
+        author,
+        allowSecrets: Boolean(args.allow_secrets),
+      });
       return JSON.stringify({ queued: true, project: args.project || "global" });
+    }
     case "memtree_dream": {
       const res = vault.runDream(home, { scanRepos: Boolean(args.scan_repos) });
       const indexed = idx.rebuildIndex(home);
       return JSON.stringify({ ...res, indexedCards: indexed }, null, 2);
     }
     case "memtree_status":
-      return JSON.stringify(idx.getStats(home), null, 2);
+      return JSON.stringify(idx.getStats(home, db), null, 2);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

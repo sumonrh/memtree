@@ -363,18 +363,57 @@ describe("7. Superseded filtering, Hebbian links, inbox/dream & MCP stdio", () =
     expect(init.result.serverInfo.version).toBe("0.3.0");
 
     const tools = await call(2, "tools/list");
-    expect(tools.result.tools.length).toBe(9);
+    expect(tools.result.tools.length).toBe(11);
 
-    await call(3, "tools/call", {
+    // Invalid visibility ("Private" typo) must be rejected over MCP!
+    const badVis = await call(3, "tools/call", {
+      name: "memtree_profile",
+      arguments: { project: "mcp-demo", purpose: "MCP test project", visibility: "Private" },
+    });
+    expect(badVis.result.isError).toBe(true);
+    expect(badVis.result.content[0].text).toContain("Invalid visibility");
+
+    await call(4, "tools/call", {
       name: "memtree_profile",
       arguments: { project: "mcp-demo", purpose: "MCP test project", visibility: "private" },
     });
 
-    const wake = await call(4, "tools/call", {
+    const wake = await call(5, "tools/call", {
       name: "memtree_wake",
       arguments: { project: "mcp-demo", budget: 400 },
     });
     expect(wake.result.content[0].text).toContain("MCP test project");
+
+    // Add, edit, and delete card over MCP + automatic author tracking from clientInfo.name
+    const added = await call(6, "tools/call", {
+      name: "memtree_add",
+      arguments: { project: "mcp-demo", title: "MCP Note", body: "Initial MCP body." },
+    });
+    const addedPayload = JSON.parse(added.result.content[0].text);
+    expect(addedPayload.author).toBe("test");
+
+    const edited = await call(7, "tools/call", {
+      name: "memtree_edit",
+      arguments: { id: addedPayload.saved, body: "Updated MCP body." },
+    });
+    expect(edited.result.isError).toBeUndefined();
+    const readAfterEdit = await call(8, "tools/call", {
+      name: "memtree_read",
+      arguments: { id: addedPayload.saved },
+    });
+    expect(JSON.parse(readAfterEdit.result.content[0].text).body.trim()).toBe("Updated MCP body.");
+
+    const deleted = await call(9, "tools/call", {
+      name: "memtree_delete",
+      arguments: { id: addedPayload.saved },
+    });
+    expect(JSON.parse(deleted.result.content[0].text).deleted).toBe(addedPayload.saved);
+    const readAfterDelete = await call(10, "tools/call", {
+      name: "memtree_read",
+      arguments: { id: addedPayload.saved },
+    });
+    expect(readAfterDelete.result.isError).toBe(true);
+
     const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     child.stdin.end();
     await exited;
@@ -409,3 +448,432 @@ describe("7. Superseded filtering, Hebbian links, inbox/dream & MCP stdio", () =
     expect(r2.stdout.trim()).toBe("{}");
   });
 });
+
+describe("8. Retroactive privacy & fail-closed visibility validation", () => {
+  test("making an existing project private immediately hides its pre-existing cards and scan-created skill cards", () => {
+    const repoDir = path.join(tmpRoot, "secret-proj");
+    fs.mkdirSync(path.join(repoDir, "skills", "billing-secret"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "skills", "billing-secret", "SKILL.md"), "# Secret Skill\n", "utf8");
+
+    // README order: scan --init-profile FIRST, add cards, THEN set visibility: private
+    vault.scanRepo(vaultHome, repoDir, { project: "secret-proj", initProfile: true });
+    vault.addCard(vaultHome, {
+      project: "secret-proj",
+      title: "Secret Architecture",
+      cardType: "decision",
+      body: "Uses classified-omega-protocol for internal sync.",
+    });
+
+    // Initially visible in unscoped search
+    expect(idx.search(vaultHome, "classified-omega-protocol").length).toBe(1);
+    expect(idx.search(vaultHome, "billing-secret").length).toBeGreaterThan(0);
+
+    // Now mark project private (without running dream or rebuildIndex!)
+    vault.upsertProjectProfile(vaultHome, "secret-proj", { visibility: "private" });
+
+    // Both existing cards AND scan-created local skill cards must immediately disappear from unscoped search & MEMORY.md!
+    expect(idx.search(vaultHome, "classified-omega-protocol").length).toBe(0);
+    expect(idx.search(vaultHome, "billing-secret").length).toBe(0);
+    expect(idx.search(vaultHome, "secret-proj").length).toBe(0);
+
+    const trunk = fs.readFileSync(path.join(vaultHome, "MEMORY.md"), "utf8");
+    expect(trunk).not.toContain("secret-proj");
+
+    // Scoped search for secret-proj still works and marks the hit private
+    const scoped = idx.search(vaultHome, "classified-omega-protocol", { project: "secret-proj" });
+    const archHit = scoped.find((h) => h.title === "Secret Architecture");
+    expect(archHit).toBeDefined();
+    expect(archHit!.visibility).toBe("private");
+  });
+
+  test("rejects invalid visibility values and fails closed to private when malformed on disk", () => {
+    expect(() =>
+      vault.upsertProjectProfile(vaultHome, "bad-vis", { visibility: "Private" as any })
+    ).toThrow(/Invalid visibility/);
+
+    expect(() =>
+      vault.addCard(vaultHome, { project: "bad-vis", title: "T", body: "Body", visibility: "internal" as any })
+    ).toThrow(/Invalid visibility/);
+
+    // Simulate malformed visibility written directly to Markdown on disk
+    vault.upsertProjectProfile(vaultHome, "hand-edited", { purpose: "Confidential roadmap" });
+    const profPath = path.join(vaultHome, "projects", "hand-edited", "PROJECT.md");
+    fs.writeFileSync(
+      profPath,
+      fs.readFileSync(profPath, "utf8").replace("visibility: public", "visibility: Private"),
+      "utf8"
+    );
+
+    const parsed = vault.parseProjectProfile(vaultHome, "hand-edited")!;
+    expect(parsed.visibility).toBe("private");
+    expect(idx.search(vaultHome, "Confidential roadmap").length).toBe(0);
+  });
+});
+
+describe("9. Data safety: collision-free IDs, atomic inbox, preserved PROJECT.md sections", () => {
+  test("inbox notes with identical first 64 chars never overwrite each other during dream", () => {
+    const prefix = "Shared prefix that is definitely longer than sixty-four characters!! ";
+    vault.appendInbox(vaultHome, "notes-proj", `${prefix}Variant Alpha details.`);
+    vault.appendInbox(vaultHome, "notes-proj", `${prefix}Variant Beta details.`);
+    vault.appendInbox(vaultHome, "notes-proj", `${prefix}Variant Gamma details.`);
+
+    const res = vault.runDream(vaultHome);
+    expect(res.digested).toBe(3);
+
+    const projDir = path.join(vaultHome, "projects", "notes-proj");
+    const cardFiles = fs
+      .readdirSync(projDir)
+      .filter((f) => f.endsWith(".md") && f !== "PROJECT.md" && f !== "GOAL.md");
+    expect(cardFiles.length).toBe(3);
+
+    const bodies = cardFiles.map((f) => fs.readFileSync(path.join(projDir, f), "utf8")).join("\n");
+    expect(bodies).toContain("Variant Alpha");
+    expect(bodies).toContain("Variant Beta");
+    expect(bodies).toContain("Variant Gamma");
+  });
+
+  test("preserves hand-written ## sections inside or after Notes in PROJECT.md across profile updates", () => {
+    vault.upsertProjectProfile(vaultHome, "custom-doc", {
+      purpose: "Custom docs test",
+      notes: "Initial note line.",
+    });
+    const profPath = path.join(vaultHome, "projects", "custom-doc", "PROJECT.md");
+    fs.appendFileSync(
+      profPath,
+      "\n## Architecture\nEvent-driven pipeline with strict ordering.\n\n## Runbook\n- Run `./deploy.sh`.\n",
+      "utf8"
+    );
+
+    // Update profile metadata
+    vault.upsertProjectProfile(vaultHome, "custom-doc", { milestone: "v2.0", nextStep: "Release" });
+
+    const after = fs.readFileSync(profPath, "utf8");
+    expect(after).toContain("Initial note line.");
+    expect(after).toContain("## Architecture");
+    expect(after).toContain("Event-driven pipeline with strict ordering.");
+    expect(after).toContain("## Runbook");
+    expect(after).toContain("Run `./deploy.sh`.");
+  });
+
+  test("recovers leftover atomic processing inbox files during dream", () => {
+    const tmpInbox = path.join(vaultHome, "inbox", "processing-12345-abcd.jsonl.tmp");
+    fs.writeFileSync(
+      tmpInbox,
+      JSON.stringify({ ts: vault.nowSecs(), project: "recover", text: "Recovered note from interrupted dream run." }) +
+        "\n",
+      "utf8"
+    );
+    const res = vault.runDream(vaultHome);
+    expect(res.digested).toBe(1);
+    expect(fs.existsSync(tmpInbox)).toBe(false);
+    expect(idx.search(vaultHome, "interrupted dream").length).toBe(1);
+  });
+});
+
+describe("10. Immediate freshness & automatic index sync after external file changes", () => {
+  test("superseded decision disappears from search and wake immediately without running dream or index", () => {
+    vault.upsertProjectProfile(vaultHome, "fresh-app", { purpose: "Freshness check" });
+    const db = idx.openDb(vaultHome);
+    const oldCard = vault.addCard(vaultHome, {
+      project: "fresh-app",
+      title: "DB Choice v1",
+      cardType: "decision",
+      body: "Use MySQL legacy engine for fresh-app.",
+    });
+    idx.upsertCard(db, oldCard, vaultHome);
+
+    const newCard = vault.addCard(vaultHome, {
+      project: "fresh-app",
+      title: "DB Choice v2",
+      cardType: "decision",
+      body: "Use PostgreSQL primary engine for fresh-app.",
+      supersedes: oldCard.id,
+    });
+    idx.upsertCard(db, newCard, vaultHome);
+    db.close();
+
+    // Immediately hidden in search without dream/rebuildIndex
+    const hits = idx.search(vaultHome, "engine", { project: "fresh-app" });
+    expect(hits.some((h) => h.id === oldCard.id)).toBe(false);
+    expect(hits.some((h) => h.id === newCard.id)).toBe(true);
+
+    // Immediately reflected in wake without dream!
+    const wake = vault.wakeContext(vaultHome, { project: "fresh-app" });
+    expect(wake).toContain("DB Choice v2");
+    expect(wake).not.toContain("DB Choice v1");
+  });
+
+  test("automatically indexes externally added, modified, and deleted Markdown files (simulating git pull)", () => {
+    const c1 = vault.addCard(vaultHome, {
+      project: "sync-test",
+      title: "Original Card",
+      body: "Contains alphaorigin881.",
+    });
+    expect(idx.search(vaultHome, "alphaorigin881").length).toBe(1);
+
+    // Simulate git pull adding a new card directly on disk
+    const pulledPath = path.join(vaultHome, "projects", "sync-test", "pulled-card.md");
+    fs.writeFileSync(
+      pulledPath,
+      "---\nid: sync-test_pulled123456\ntitle: \"Pulled Card\"\nproject: sync-test\ntype: note\nstatus: active\nvisibility: public\ntags: []\nupdated: 1700000000\n---\n\nContains betapulled992.\n",
+      "utf8"
+    );
+    const pulledHits = idx.search(vaultHome, "betapulled992");
+    expect(pulledHits.length).toBe(1);
+    expect(pulledHits[0].title).toBe("Pulled Card");
+
+    // Simulate git pull deleting the original card on disk
+    fs.unlinkSync(path.join(vaultHome, c1.relPath));
+    expect(idx.search(vaultHome, "alphaorigin881").length).toBe(0);
+  });
+});
+
+describe("11. Project identity via Git remote URL & same-folder disambiguation", () => {
+  test("same folder name (clientA/api vs clientB/api) never leaks client A's private profile", () => {
+    const repoA = path.join(tmpRoot, "clientA", "api");
+    const repoB = path.join(tmpRoot, "clientB", "api");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+
+    spawnSync("git", ["init", "-q"], { cwd: repoA });
+    spawnSync("git", ["remote", "add", "origin", "git@github.com:clientA/api.git"], { cwd: repoA });
+    spawnSync("git", ["init", "-q"], { cwd: repoB });
+    spawnSync("git", ["remote", "add", "origin", "https://github.com/clientB/api.git"], { cwd: repoB });
+
+    vault.upsertProjectProfile(vaultHome, "clienta-api", {
+      purpose: "Client A top secret API",
+      visibility: "private",
+      repoPath: repoA,
+    });
+
+    // Opening clientB/api must NOT resolve to clientA's private profile!
+    expect(vault.resolveProjectFromCwd(vaultHome, repoB)).toBeNull();
+    const wakeB = vault.wakeContext(vaultHome, { cwd: repoB });
+    expect(wakeB).not.toContain("Client A top secret API");
+
+    // Cloning clientA/api to another directory on a different machine resolves via Git remote URL!
+    const cloneA = path.join(tmpRoot, "other-machine", "renamed-folder");
+    fs.mkdirSync(cloneA, { recursive: true });
+    spawnSync("git", ["init", "-q"], { cwd: cloneA });
+    spawnSync("git", ["remote", "add", "origin", "https://token@github.com/ClientA/api.git"], { cwd: cloneA });
+    fs.rmSync(path.join(vaultHome, ".index", "local_paths.json"), { force: true });
+    expect(vault.resolveProjectFromCwd(vaultHome, cloneA)).toBe("clienta-api");
+  });
+});
+
+describe("12. Unicode, CJK, Bengali, C++/C# symbols, and search relevance cutoff", () => {
+  test("supports Chinese, Bengali, and distinct C++ vs C# slugs and search queries", () => {
+    expect(vault.slugify("中文项目")).toBe("中文项目");
+    expect(vault.slugify("বাংলা অ্যাপ")).toBe("বাংলা-অ্যাপ");
+    expect(vault.slugify("C++")).toBe("cpp");
+    expect(vault.slugify("C#")).toBe("csharp");
+
+    vault.addCard(vaultHome, {
+      project: "中文项目",
+      title: "中文搜索架构",
+      body: "使用倒排索引进行快速全文检索和记忆管理。",
+    });
+    vault.addCard(vaultHome, {
+      project: "বাংলা অ্যাপ",
+      title: "বাংলা অথেনটিকেশন নোট",
+      body: "টোকেন ভেরিফিকেশন এবং সেশন ম্যানেজমেন্ট।",
+    });
+    vault.addCard(vaultHome, {
+      project: "C++",
+      title: "C++ Arena Allocator",
+      body: "Custom C++ memory pool for zero-copy buffers.",
+    });
+    vault.addCard(vaultHome, {
+      project: "C#",
+      title: "C# GC Tuning",
+      body: "Server garbage collector tuning in C# runtime.",
+    });
+
+    const zhHits = idx.search(vaultHome, "全文检索");
+    expect(zhHits.some((h) => h.project === "中文项目")).toBe(true);
+
+    const bnHits = idx.search(vaultHome, "ভেরিফিকেশন");
+    expect(bnHits.some((h) => h.project === "বাংলা-অ্যাপ")).toBe(true);
+
+    const cppHits = idx.search(vaultHome, "C++");
+    expect(cppHits.some((h) => h.project === "cpp")).toBe(true);
+    expect(cppHits.some((h) => h.project === "csharp")).toBe(false);
+
+    const csHits = idx.search(vaultHome, "C#");
+    expect(csHits.some((h) => h.project === "csharp")).toBe(true);
+    expect(csHits.some((h) => h.project === "cpp")).toBe(false);
+  });
+
+  test("filters stop-words and cuts off irrelevant lunch cards on authentication queries", () => {
+    vault.addCard(vaultHome, {
+      project: "app",
+      title: "Authentication Flow",
+      body: "JWT authentication tokens expire after 15 minutes with refresh rotation.",
+    });
+    vault.addCard(vaultHome, {
+      project: "app",
+      title: "Team Lunch Spot",
+      body: "We went for lunch at the taco place in the plaza with the team.",
+    });
+
+    const hits = idx.search(vaultHome, "how does the authentication work for the app");
+    expect(hits.some((h) => h.title === "Authentication Flow")).toBe(true);
+    expect(hits.some((h) => h.title === "Team Lunch Spot")).toBe(false);
+  });
+});
+
+describe("13. Archived projects, strict budgets, and accurate last_verified", () => {
+  test("archived project's cards are excluded from default search and shown with includeSuperseded", () => {
+    vault.upsertProjectProfile(vaultHome, "old-proj", { purpose: "Legacy service", status: "active" });
+    vault.addCard(vaultHome, {
+      project: "old-proj",
+      title: "Old Billing Schema",
+      body: "Uses deprecated-invoice-v1-xyz table.",
+    });
+    expect(idx.search(vaultHome, "deprecated-invoice-v1-xyz").length).toBe(1);
+
+    // Archive the project — its cards must stop appearing in default search
+    vault.upsertProjectProfile(vaultHome, "old-proj", { status: "archived" });
+    expect(idx.search(vaultHome, "deprecated-invoice-v1-xyz").length).toBe(0);
+    expect(idx.search(vaultHome, "deprecated-invoice-v1-xyz", { includeSuperseded: true }).length).toBe(1);
+  });
+
+  test("strictly enforces token budgets on wake (long USER.md) and search (JSON serialization size)", () => {
+    // Long USER.md (~2000 tokens)
+    const longUser = "# User Profile\n\n" + "Preference detail line about architecture and workflows.\n".repeat(150);
+    fs.writeFileSync(path.join(vaultHome, "USER.md"), longUser, "utf8");
+
+    const globalWake = vault.wakeContext(vaultHome, { budget: 600 });
+    expect(vault.estimateTokens(globalWake)).toBeLessThanOrEqual(600);
+
+    // Search JSON budget enforcement
+    for (let i = 0; i < 10; i++) {
+      vault.addCard(vaultHome, {
+        project: "budget-proj",
+        title: `Budgeted Architecture Card Number ${i} with descriptive metadata`,
+        body: `Detailed architecture analysis about budgettoken${i} and distributed consensus protocols. `.repeat(6),
+      });
+    }
+    const hits = idx.search(vaultHome, "architecture analysis distributed", { limit: 10, tokenBudget: 400 });
+    const serialized = JSON.stringify(hits, null, 2);
+    expect(vault.estimateTokens(serialized)).toBeLessThanOrEqual(400);
+    expect(hits.length).toBeGreaterThan(0);
+  });
+
+  test("routine profile edits preserve last_verified instead of stamping today", () => {
+    vault.upsertProjectProfile(vaultHome, "ver-proj", {
+      purpose: "Verification date test",
+      lastVerified: "2025-01-15",
+    });
+    vault.upsertProjectProfile(vaultHome, "ver-proj", {
+      milestone: "v1.2",
+      nextStep: "Write docs",
+    });
+    const parsed = vault.parseProjectProfile(vaultHome, "ver-proj")!;
+    expect(parsed.lastVerified).toBe("2025-01-15");
+    expect(parsed.milestone).toBe("v1.2");
+  });
+});
+
+describe("14. Scanner accuracy: Bun+Vitest, pnpm, custom commands, and git drift noise", () => {
+  test("detects bun run test for Bun+Vitest, pnpm commands, and preserves custom commands on --apply", () => {
+    const bunVitestDir = path.join(tmpRoot, "bun-vitest");
+    fs.mkdirSync(bunVitestDir, { recursive: true });
+    fs.writeFileSync(path.join(bunVitestDir, "bun.lock"), "", "utf8");
+    fs.writeFileSync(
+      path.join(bunVitestDir, "package.json"),
+      JSON.stringify({ name: "bun-vitest", scripts: { build: "vite build", test: "vitest run" } }),
+      "utf8"
+    );
+    const bunRep = vault.scanRepo(vaultHome, bunVitestDir, { project: "bun-vitest", initProfile: true });
+    expect(bunRep.detectedTestCmd).toBe("bun run test");
+
+    // Set a custom build & test command, then run --apply -> custom commands must be preserved!
+    vault.upsertProjectProfile(vaultHome, "bun-vitest", {
+      buildCmd: "bun run build:prod --minify",
+      testCmd: "bun run test -- --coverage",
+    });
+    vault.scanRepo(vaultHome, bunVitestDir, { project: "bun-vitest", apply: true });
+    const prof = vault.parseProjectProfile(vaultHome, "bun-vitest")!;
+    expect(prof.buildCmd).toBe("bun run build:prod --minify");
+    expect(prof.testCmd).toBe("bun run test -- --coverage");
+
+    // pnpm detection
+    const pnpmDir = path.join(tmpRoot, "pnpm-app");
+    fs.mkdirSync(pnpmDir, { recursive: true });
+    fs.writeFileSync(path.join(pnpmDir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+    fs.writeFileSync(
+      path.join(pnpmDir, "package.json"),
+      JSON.stringify({ name: "pnpm-app", scripts: { build: "tsc", test: "vitest" } }),
+      "utf8"
+    );
+    const pnpmRep = vault.scanRepo(vaultHome, pnpmDir, { project: "pnpm-app" });
+    expect(pnpmRep.detectedBuildCmd).toBe("pnpm run build");
+    expect(pnpmRep.detectedTestCmd).toBe("pnpm test");
+    expect(pnpmRep.detectedTools).toContain("pnpm");
+  });
+
+  test("single normal git commit does not trigger noisy drift alerts", () => {
+    const gitRepo = path.join(tmpRoot, "git-calm");
+    fs.mkdirSync(gitRepo, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    spawnSync("git", ["init", "-q"], { cwd: gitRepo, env: gitEnv });
+    fs.writeFileSync(path.join(gitRepo, "README.md"), "# Init\n", "utf8");
+    spawnSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
+    spawnSync("git", ["commit", "-q", "-m", "initial"], { cwd: gitRepo, env: gitEnv });
+
+    vault.scanRepo(vaultHome, gitRepo, { project: "git-calm", initProfile: true });
+
+    // Add 1 normal commit
+    fs.writeFileSync(path.join(gitRepo, "README.md"), "# Updated\n", "utf8");
+    spawnSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
+    spawnSync("git", ["commit", "-q", "-m", "normal commit"], { cwd: gitRepo, env: gitEnv });
+
+    const rep = vault.scanRepo(vaultHome, gitRepo, { project: "git-calm" });
+    expect(rep.drift.length).toBe(0);
+  });
+});
+
+describe("15. Secret scanning, SQLite busy_timeout, and sync script error handling", () => {
+  test("blocks accidental API keys/tokens unless allowSecrets is explicitly set", () => {
+    const fakeGithubPat = "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8";
+    expect(() =>
+      vault.addCard(vaultHome, {
+        project: "sec-test",
+        title: "CI Token",
+        body: `Export TOKEN=${fakeGithubPat}`,
+      })
+    ).toThrow(/GitHub token/);
+
+    expect(() =>
+      vault.appendInbox(vaultHome, "sec-test", "Use AKIAIOSFODNN7EXAMPLE in prod")
+    ).toThrow(/AWS access key/);
+
+    // Explicit override works
+    const allowed = vault.addCard(vaultHome, {
+      project: "sec-test",
+      title: "Example Placeholder",
+      body: `Example: ${fakeGithubPat}`,
+      allowSecrets: true,
+    });
+    expect(allowed.id).toContain("sec-test_");
+  });
+
+  test("SQLite opens with busy_timeout >= 5000ms", () => {
+    const db = idx.openDb(vaultHome);
+    try {
+      const row = db.query("PRAGMA busy_timeout;").get() as { timeout?: number; busy_timeout?: number };
+      const val = row.timeout ?? row.busy_timeout ?? 0;
+      expect(val).toBeGreaterThanOrEqual(5000);
+    } finally {
+      db.close();
+    }
+  });
+});
+

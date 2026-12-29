@@ -1,9 +1,11 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export type CardStatus = "active" | "paused" | "archived" | "superseded";
+export type ProjectStatus = "active" | "paused" | "archived";
 export type Visibility = "public" | "private";
 
 export interface Card {
@@ -22,6 +24,7 @@ export interface Card {
   triggerWhen: string | null;
   version: string | null;
   lastVerified: string | null;
+  author: string | null;
   body: string;
   relPath: string;
 }
@@ -29,10 +32,11 @@ export interface Card {
 export interface ProjectProfile {
   project: string;
   purpose: string;
-  status: "active" | "paused" | "archived";
+  status: ProjectStatus;
   visibility: Visibility;
   milestone: string;
   repoName: string; // Portable folder name (machine-specific paths live in .index/local_paths.json)
+  repoRemote: string; // Normalized Git origin remote URL (e.g. github.com/owner/repo) for unique cross-machine identity
   stack: string[];
   tools: string[];
   entryPoints: string[];
@@ -44,6 +48,7 @@ export interface ProjectProfile {
   lastCommit: string;
   skills: string[]; // Canonical skill slugs/titles referencing skills/*.md (single source of truth)
   notes: string;
+  extraSections: string[]; // Hand-written Markdown ## sections preserved verbatim across updates
 }
 
 export interface DetectedLocalSkill {
@@ -61,6 +66,7 @@ export interface ScanReport {
   detectedTestCmd: string;
   detectedSkills: DetectedLocalSkill[];
   gitHead: string;
+  gitRemote: string;
   profileExists: boolean;
   profileCreated: boolean;
   profileApplied: boolean;
@@ -71,6 +77,103 @@ export interface InboxEntry {
   ts: number;
   project: string;
   text: string;
+  author?: string | null;
+}
+
+export function validateVisibility(val: unknown): Visibility {
+  if (val === "public" || val === "private") return val;
+  throw new Error(`Invalid visibility: ${JSON.stringify(val)}. Must be "public" or "private".`);
+}
+
+export function validateProjectStatus(val: unknown): ProjectStatus {
+  if (val === "active" || val === "paused" || val === "archived") return val;
+  throw new Error(`Invalid project status: ${JSON.stringify(val)}. Must be "active", "paused", or "archived".`);
+}
+
+export function validateCardStatus(val: unknown): CardStatus {
+  if (val === "active" || val === "paused" || val === "archived" || val === "superseded") return val;
+  throw new Error(
+    `Invalid card status: ${JSON.stringify(val)}. Must be "active", "paused", "archived", or "superseded".`
+  );
+}
+
+/**
+ * Parse visibility from Markdown frontmatter fail-closed:
+ * - Missing / empty -> null (caller inherits or defaults)
+ * - "public" -> "public"
+ * - Anything else (including "private", "Private", typos) -> "private"
+ */
+export function parseVisibilityFailClosed(raw: string): Visibility | null {
+  const vv = parseScalarVal(raw);
+  if (!vv) return null;
+  return vv === "public" ? "public" : "private";
+}
+
+const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
+  { name: "Private key block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/ },
+  { name: "AWS access key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { name: "GitHub token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { name: "Slack token", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
+  { name: "Anthropic/OpenAI API key", re: /\bsk-(?:ant-api\d*-|proj-)[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{32,}\b/ },
+  { name: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { name: "Stripe live key", re: /\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b/ },
+  { name: "Database URL with credentials", re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:[^@\s/]+@[^\s/]+/i },
+];
+
+export function detectSecrets(text: string): string[] {
+  if (!text) return [];
+  const hits: string[] = [];
+  for (const p of SECRET_PATTERNS) {
+    if (p.re.test(text)) hits.push(p.name);
+  }
+  return hits;
+}
+
+export function assertNoSecrets(texts: Array<string | null | undefined>, allowSecrets = false): void {
+  if (allowSecrets) return;
+  const found = new Set<string>();
+  for (const t of texts) {
+    if (!t) continue;
+    for (const hit of detectSecrets(t)) found.add(hit);
+  }
+  if (found.size > 0) {
+    throw new Error(
+      `Refused to save potential secret(s) into plain-text Markdown vault: ${[...found].join(", ")}. Redact the secret or pass --allow-secrets / allow_secrets=true to override.`
+    );
+  }
+}
+
+export function normalizeGitRemote(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  // Handle SCP-style SSH: git@github.com:org/repo.git
+  const scp = trimmed.match(/^(?:[^@\s]+@)?([a-zA-Z0-9.-]+):(.+)$/);
+  if (scp && !trimmed.includes("://")) {
+    const host = scp[1].toLowerCase();
+    const repoPath = scp[2].replace(/^\/+/, "").replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+    return `${host}/${repoPath}`;
+  }
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase();
+    const repoPath = u.pathname.replace(/^\/+/, "").replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+    return host && repoPath ? `${host}/${repoPath}` : "";
+  } catch {
+    return trimmed.replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+export function getGitRemoteUrl(repoDir: string): string {
+  try {
+    const res = spawnSync("git", ["-C", repoDir, "config", "--get", "remote.origin.url"], {
+      encoding: "utf8",
+      timeout: 1500,
+    });
+    if (res.status === 0 && res.stdout) {
+      return normalizeGitRemote(res.stdout);
+    }
+  } catch {}
+  return "";
 }
 
 export function nowSecs(): number {
@@ -95,12 +198,21 @@ export function defaultHome(): string {
 }
 
 export function slugify(input: string): string {
-  const cleaned = input
+  const normalized = input
+    .normalize("NFC")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/([a-z0-9])\+\+/g, "$1pp")
+    .replace(/([a-z0-9])#/g, "$1sharp");
+  const cleaned = normalized
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
+    .slice(0, 48)
+    .replace(/-+$/, "");
   return cleaned || "note";
+}
+
+export function randomHexId(bytes = 6): string {
+  return crypto.randomBytes(bytes).toString("hex");
 }
 
 export function hashId(input: string): string {
@@ -286,6 +398,7 @@ export function formatCardMd(card: Card): string {
   if (card.triggerWhen) lines.push(`trigger: ${encodeJsonScalar(card.triggerWhen)}`);
   if (card.version) lines.push(`version: ${encodeJsonScalar(card.version)}`);
   if (card.lastVerified) lines.push(`last_verified: ${card.lastVerified}`);
+  if (card.author) lines.push(`author: ${encodeJsonScalar(card.author)}`);
   if (card.supersedes) lines.push(`supersedes: ${card.supersedes}`);
   lines.push(`updated: ${card.updated}`);
   lines.push("---", "");
@@ -303,6 +416,17 @@ function inferProject(relPath: string): string {
 export function getProjectVisibility(home: string, project: string): Visibility {
   const prof = parseProjectProfile(home, project);
   return prof?.visibility || "public";
+}
+
+export function isSkillEffectivelyPrivate(home: string, card: Pick<Card, "visibility" | "project" | "cardType" | "appliesTo">): boolean {
+  if (card.visibility !== "public") return true;
+  if (card.project !== "skills" && card.project !== "global" && getProjectVisibility(home, card.project) !== "public") {
+    return true;
+  }
+  if (card.cardType === "skill" && card.appliesTo.length > 0 && !card.appliesTo.includes("*")) {
+    return card.appliesTo.every((p) => getProjectVisibility(home, p) !== "public");
+  }
+  return false;
 }
 
 export function parseCardMd(fullPath: string, home: string): Card | null {
@@ -325,6 +449,7 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
   let triggerWhen: string | null = null;
   let version: string | null = null;
   let lastVerified: string | null = null;
+  let author: string | null = null;
   let supersedes: string | null = null;
   let updated = 0;
   let body = raw;
@@ -348,8 +473,7 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
           const sv = parseScalarVal(v);
           if (sv === "active" || sv === "paused" || sv === "archived" || sv === "superseded") status = sv;
         } else if (k === "visibility") {
-          const vv = parseScalarVal(v);
-          if (vv === "public" || vv === "private") visibility = vv;
+          visibility = parseVisibilityFailClosed(v);
         } else if (k === "supersedes" && v) supersedes = parseScalarVal(v);
         else if (k === "updated") updated = Number.parseInt(v, 10) || 0;
         else if (k === "tags") tags = parseListVal(v);
@@ -358,6 +482,7 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
         else if (k === "trigger" && v) triggerWhen = parseScalarVal(v);
         else if (k === "version" && v) version = parseScalarVal(v);
         else if (k === "last_verified" && v) lastVerified = parseScalarVal(v);
+        else if (k === "author" && v) author = parseScalarVal(v);
         else if (k === "purpose" && !title && cardType === "profile") title = `${project} — ${parseScalarVal(v)}`;
         else if (k === "stack" && cardType === "profile") tags.push(...parseListVal(v));
         else if (k === "tools" && cardType === "profile") tags.push(...parseListVal(v));
@@ -372,7 +497,16 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
   if (!visibility) {
     // Inherit private visibility from project's PROJECT.md when not explicitly set on the card
     visibility = cardType === "profile" ? "public" : getProjectVisibility(home, projSlug);
+  } else if (cardType !== "profile" && projSlug !== "skills" && projSlug !== "global") {
+    // Project-level privacy always dominates card-level visibility (fail-closed)
+    if (getProjectVisibility(home, projSlug) !== "public") {
+      visibility = "private";
+    }
   }
+  if (cardType === "skill" && isSkillEffectivelyPrivate(home, { visibility, project: projSlug, cardType, appliesTo })) {
+    visibility = "private";
+  }
+
   if (!title) title = cardType === "profile" ? `${projSlug} Project Profile` : path.basename(fullPath, ".md");
   if (!id) id = cardType === "profile" ? `${projSlug}_profile` : `${projSlug}_${hashId(relPath)}`;
 
@@ -392,6 +526,7 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
     triggerWhen,
     version,
     lastVerified,
+    author,
     body,
     relPath,
   };
@@ -412,6 +547,11 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
     `purpose: ${encodeJsonScalar(p.purpose)}`,
     `milestone: ${encodeJsonScalar(p.milestone)}`,
     `repo_name: ${encodeJsonScalar(p.repoName)}`,
+  ];
+  if (p.repoRemote) {
+    lines.push(`repo_remote: ${encodeJsonScalar(p.repoRemote)}`);
+  }
+  lines.push(
     `stack: ${encodeJsonList(p.stack)}`,
     `tools: ${encodeJsonList(p.tools)}`,
     `entry_points: ${encodeJsonList(p.entryPoints)}`,
@@ -429,14 +569,14 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
     "",
     `- **Purpose:** ${p.purpose || "(unset)"}`,
     `- **Status / Milestone:** ${p.status}${p.visibility === "private" ? " [private]" : ""}${p.milestone ? ` — ${p.milestone}` : ""}`,
-    `- **Repo Folder:** ${p.repoName || "(unset)"}`,
+    `- **Repo Folder:** ${p.repoName || "(unset)"}${p.repoRemote ? ` (\`${p.repoRemote}\`)` : ""}`,
     `- **Stack:** ${p.stack.length ? p.stack.join(", ") : "(unset)"}`,
     `- **Canonical Tools:** ${p.tools.length ? p.tools.join(", ") : "(unset)"}`,
     `- **Entry Points:** ${p.entryPoints.length ? p.entryPoints.join(", ") : "(unset)"}`,
     `- **Build / Test:** \`${p.buildCmd || "n/a"}\` | \`${p.testCmd || "n/a"}\``,
     `- **Next Step:** ${p.nextStep || "(unset)"}`,
-    `- **Last Verified:** ${p.lastVerified || "(never)"}${p.lastCommit ? ` (git: \`${p.lastCommit}\`)` : ""}`,
-  ];
+    `- **Last Verified:** ${p.lastVerified || "(never)"}${p.lastCommit ? ` (git: \`${p.lastCommit}\`)` : ""}`
+  );
 
   if (p.constraints.length > 0) {
     lines.push("", "## Hard Constraints");
@@ -449,6 +589,11 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
 
   if (p.notes.trim()) {
     lines.push("", "## Notes", p.notes.trim());
+  }
+
+  for (const sec of p.extraSections || []) {
+    const trimmed = sec.trim();
+    if (trimmed) lines.push("", trimmed);
   }
 
   return lines.join("\n") + "\n";
@@ -472,6 +617,7 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     visibility: "public",
     milestone: "",
     repoName: "",
+    repoRemote: "",
     stack: [],
     tools: [],
     entryPoints: [],
@@ -483,6 +629,7 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     lastCommit: "",
     skills: [],
     notes: "",
+    extraSections: [],
   };
 
   let body = raw;
@@ -503,10 +650,11 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
           const sv = parseScalarVal(v);
           if (sv === "active" || sv === "paused" || sv === "archived") prof.status = sv;
         } else if (k === "visibility") {
-          const vv = parseScalarVal(v);
-          if (vv === "public" || vv === "private") prof.visibility = vv;
+          const vv = parseVisibilityFailClosed(v);
+          if (vv) prof.visibility = vv;
         } else if (k === "milestone") prof.milestone = parseScalarVal(v);
         else if (k === "repo_name") prof.repoName = parseScalarVal(v);
+        else if (k === "repo_remote") prof.repoRemote = normalizeGitRemote(parseScalarVal(v));
         else if (k === "repo_path") legacyRepoPath = parseScalarVal(v);
         else if (k === "stack") prof.stack = parseListVal(v);
         else if (k === "tools") prof.tools = parseListVal(v);
@@ -530,43 +678,87 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     }
   }
 
-  // Parse legacy body ## Hard Constraints / ## Notes if frontmatter lacked constraints
+  // Parse body sections, preserving any unknown hand-written ## sections verbatim
+  const KNOWN_SECTIONS = new Set(["hard constraints", "referenced skills", "notes"]);
   let section = "";
+  let inFence = false;
+  let currentExtra: string[] | null = null;
   const noteLines: string[] = [];
   const legacyConstraints: string[] = [];
+  const extraSections: string[] = [];
+
+  const flushExtra = () => {
+    if (currentExtra) {
+      const text = currentExtra.join("\n").trim();
+      if (text) extraSections.push(text);
+      currentExtra = null;
+    }
+  };
+
   for (const line of body.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (trimmed.startsWith("## ")) {
-      section = trimmed.slice(3).trim().toLowerCase();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+    }
+    if (!inFence && trimmed.startsWith("## ")) {
+      flushExtra();
+      const heading = trimmed.slice(3).trim().toLowerCase();
+      section = heading;
+      if (!KNOWN_SECTIONS.has(heading)) {
+        currentExtra = [line];
+      }
       continue;
     }
-    if (section === "hard constraints" && trimmed.startsWith("- ")) {
+    if (currentExtra) {
+      currentExtra.push(line);
+    } else if (section === "hard constraints" && trimmed.startsWith("- ")) {
       legacyConstraints.push(trimmed.slice(2).trim());
     } else if (section === "notes") {
       noteLines.push(line);
     }
   }
+  flushExtra();
+
   if (prof.constraints.length === 0 && legacyConstraints.length > 0) {
     prof.constraints = legacyConstraints;
   }
   prof.notes = noteLines.join("\n").trim();
+  prof.extraSections = extraSections;
   return prof;
 }
 
 export function upsertProjectProfile(
   home: string,
   project: string,
-  patch: Partial<ProjectProfile> & { repoPath?: string; addSkill?: string }
+  patch: Partial<ProjectProfile> & { repoPath?: string; addSkill?: string; allowSecrets?: boolean }
 ): ProjectProfile {
   initVault(home);
+  if (patch.visibility !== undefined) validateVisibility(patch.visibility);
+  if (patch.status !== undefined) validateProjectStatus(patch.status);
+  assertNoSecrets(
+    [
+      patch.purpose,
+      patch.milestone,
+      patch.buildCmd,
+      patch.testCmd,
+      patch.nextStep,
+      patch.notes,
+      ...(patch.constraints || []),
+      ...(patch.extraSections || []),
+    ],
+    patch.allowSecrets
+  );
+
   const slug = slugify(project);
-  const existing = parseProjectProfile(home, slug) || {
+  const existingParsed = parseProjectProfile(home, slug);
+  const existing: ProjectProfile = existingParsed || {
     project: slug,
     purpose: "",
-    status: "active" as const,
-    visibility: "public" as Visibility,
+    status: "active",
+    visibility: "public",
     milestone: "",
     repoName: "",
+    repoRemote: "",
     stack: [],
     tools: [],
     entryPoints: [],
@@ -578,12 +770,18 @@ export function upsertProjectProfile(
     lastCommit: "",
     skills: [],
     notes: "",
+    extraSections: [],
   };
 
   let repoName = patch.repoName !== undefined ? patch.repoName : existing.repoName;
+  let repoRemote = patch.repoRemote !== undefined ? normalizeGitRemote(patch.repoRemote) : existing.repoRemote;
   if (patch.repoPath) {
     setLocalRepoPath(home, slug, patch.repoPath);
     repoName = path.basename(path.resolve(patch.repoPath));
+    if (patch.repoRemote === undefined) {
+      const detectedRemote = getGitRemoteUrl(patch.repoPath);
+      if (detectedRemote) repoRemote = detectedRemote;
+    }
   }
 
   const merged: ProjectProfile = {
@@ -594,6 +792,7 @@ export function upsertProjectProfile(
     visibility: patch.visibility !== undefined ? patch.visibility : existing.visibility,
     milestone: patch.milestone !== undefined ? patch.milestone : existing.milestone,
     repoName,
+    repoRemote,
     stack: patch.stack !== undefined ? patch.stack : existing.stack,
     tools: patch.tools !== undefined ? patch.tools : existing.tools,
     entryPoints: patch.entryPoints !== undefined ? patch.entryPoints : existing.entryPoints,
@@ -601,10 +800,12 @@ export function upsertProjectProfile(
     testCmd: patch.testCmd !== undefined ? patch.testCmd : existing.testCmd,
     constraints: patch.constraints !== undefined ? patch.constraints : existing.constraints,
     nextStep: patch.nextStep !== undefined ? patch.nextStep : existing.nextStep,
-    lastVerified: patch.lastVerified !== undefined ? patch.lastVerified : todayIso(),
+    // Preserve existing lastVerified on routine edits; only stamp today on brand-new profiles or explicit updates
+    lastVerified: patch.lastVerified !== undefined ? patch.lastVerified : existing.lastVerified,
     lastCommit: patch.lastCommit !== undefined ? patch.lastCommit : existing.lastCommit,
     skills: patch.skills !== undefined ? patch.skills : [...existing.skills],
     notes: patch.notes !== undefined ? patch.notes : existing.notes,
+    extraSections: patch.extraSections !== undefined ? patch.extraSections : [...existing.extraSections],
   };
 
   if (patch.addSkill && !merged.skills.some((s) => s.toLowerCase() === patch.addSkill!.toLowerCase())) {
@@ -614,6 +815,7 @@ export function upsertProjectProfile(
   const projDir = path.join(home, "projects", slug);
   fs.mkdirSync(projDir, { recursive: true });
   fs.writeFileSync(path.join(projDir, "PROJECT.md"), formatProjectProfileMd(merged), "utf8");
+  refreshTrunkMemory(home);
   return merged;
 }
 
@@ -631,7 +833,8 @@ export function listAllProfiles(home: string): ProjectProfile[] {
 
 export function resolveProjectFromCwd(home: string, cwd: string): string | null {
   if (!cwd) return null;
-  const normCwd = path.resolve(cwd).replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+  const absCwd = path.resolve(cwd);
+  const normCwd = absCwd.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
 
   // 1. Machine-local repo path map (exact or prefix match, longest path wins)
   const localMap = loadLocalPaths(home);
@@ -647,18 +850,51 @@ export function resolveProjectFromCwd(home: string, cwd: string): string | null 
   }
   if (bestMatch) return bestMatch.slug;
 
-  // 2. Portable `repo_name` match in PROJECT.md (works on any OS/device!)
-  const cwdLeaf = path.basename(normCwd);
-  for (const prof of listAllProfiles(home)) {
-    if (prof.repoName && prof.repoName.toLowerCase() === cwdLeaf) {
-      return prof.project;
-    }
+  const profiles = listAllProfiles(home);
+  const cwdRemote = fs.existsSync(absCwd) ? getGitRemoteUrl(absCwd) : "";
+
+  // 2. Unique cross-machine identity via normalized Git remote URL
+  if (cwdRemote) {
+    const remoteMatches = profiles.filter((p) => p.repoRemote && p.repoRemote === cwdRemote);
+    if (remoteMatches.length === 1) return remoteMatches[0].project;
+    if (remoteMatches.length > 1) return null; // Ambiguous
   }
 
-  // 3. Fallback: folder slug matches an existing project branch
+  // Helper: does this project already belong to a DIFFERENT existing repo on this machine or a different remote?
+  const conflictsWithCwd = (prof: ProjectProfile): boolean => {
+    if (cwdRemote && prof.repoRemote && prof.repoRemote !== cwdRemote) return true;
+    const mapped = localMap[prof.project];
+    if (mapped) {
+      const normMapped = path.resolve(mapped).replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+      if (normMapped !== normCwd && !normCwd.startsWith(normMapped + "/") && fs.existsSync(mapped)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 3. Portable `repo_name` match in PROJECT.md (only when unambiguous and conflict-free!)
+  const cwdLeaf = path.basename(normCwd);
+  const nameMatches = profiles.filter(
+    (prof) => prof.repoName && prof.repoName.toLowerCase() === cwdLeaf && !conflictsWithCwd(prof)
+  );
+  if (nameMatches.length === 1) {
+    const cand = nameMatches[0];
+    // Never guess a private profile by basename alone when the profile has a known remote that cwd lacks
+    if (!(cand.visibility !== "public" && cand.repoRemote && !cwdRemote)) {
+      return cand.project;
+    }
+  }
+  if (nameMatches.length > 1) return null; // Ambiguous folder name — refuse to guess
+
+  // 4. Fallback: folder slug matches an existing project branch (only if conflict-free)
   const leafSlug = slugify(cwdLeaf);
   if (fs.existsSync(path.join(home, "projects", leafSlug))) {
-    return leafSlug;
+    const prof = profiles.find((p) => p.project === leafSlug);
+    if (!prof) return leafSlug;
+    if (!conflictsWithCwd(prof) && !(prof.visibility !== "public" && prof.repoRemote && !cwdRemote)) {
+      return leafSlug;
+    }
   }
   return null;
 }
@@ -681,7 +917,7 @@ export function listSkillsForProject(home: string, project: string): Card[] {
     const c = parseCardMd(path.join(skillsDir, ent.name), home);
     if (!c || c.status !== "active") continue;
     // Privacy invariant: private skill cards ONLY surface for projects listed in their applies_to
-    if (c.visibility === "private" && !c.appliesTo.includes(slug)) continue;
+    if (isSkillEffectivelyPrivate(home, c) && !c.appliesTo.includes(slug)) continue;
     const matched =
       c.appliesTo.includes(slug) ||
       c.appliesTo.includes("*") ||
@@ -701,16 +937,66 @@ export function listSkillsForProject(home: string, project: string): Card[] {
 // Bidirectional Manifest & Git Drift Scanner (<20ms per repo)
 // ============================================================
 
+const AUTO_BUILD_CMDS = new Set([
+  "npm run build",
+  "pnpm run build",
+  "yarn build",
+  "bun run build",
+  "cargo build --release",
+  "go build ./...",
+]);
+
+const AUTO_TEST_CMDS = new Set([
+  "npm test",
+  "pnpm test",
+  "yarn test",
+  "bun test",
+  "bun run test",
+  "cargo test",
+  "pytest",
+  "go test ./...",
+]);
+
+const GIT_DRIFT_COMMIT_THRESHOLD = 20;
+
 export function scanRepo(
   home: string,
   repoDir: string,
-  opts: { project?: string; initProfile?: boolean; apply?: boolean } = {}
+  opts: { project?: string; initProfile?: boolean; apply?: boolean; visibility?: Visibility } = {}
 ): ScanReport {
   const absRepo = path.resolve(repoDir);
   if (!fs.existsSync(absRepo)) {
     throw new Error(`Repository path does not exist: ${absRepo}`);
   }
-  const project = slugify(opts.project || path.basename(absRepo));
+  if (opts.visibility !== undefined) validateVisibility(opts.visibility);
+
+  const gitRemote = getGitRemoteUrl(absRepo);
+  let project: string;
+  if (opts.project) {
+    project = slugify(opts.project);
+  } else {
+    const resolved = resolveProjectFromCwd(home, absRepo);
+    if (resolved) {
+      project = resolved;
+    } else {
+      const baseSlug = slugify(path.basename(absRepo));
+      const existingBase = parseProjectProfile(home, baseSlug);
+      const localMapped = getLocalRepoPath(home, baseSlug);
+      const normAbs = absRepo.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+      const normMapped = localMapped ? path.resolve(localMapped).replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "") : "";
+      const conflicts =
+        existingBase &&
+        ((gitRemote && existingBase.repoRemote && existingBase.repoRemote !== gitRemote) ||
+          (normMapped && normMapped !== normAbs && fs.existsSync(localMapped!)));
+      if (conflicts) {
+        const parentSlug = slugify(path.basename(path.dirname(absRepo)));
+        project = slugify(`${parentSlug}-${baseSlug}`);
+      } else {
+        project = baseSlug;
+      }
+    }
+  }
+
   const stack = new Set<string>();
   const tools = new Set<string>();
   const entryPoints: string[] = [];
@@ -724,12 +1010,26 @@ export function scanRepo(
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
       const scriptsBlob = JSON.stringify(pkg.scripts || {});
-      const hasBun =
+      const pmField = typeof pkg.packageManager === "string" ? pkg.packageManager.toLowerCase() : "";
+
+      let runner: "bun" | "pnpm" | "yarn" | "npm" = "npm";
+      if (
+        pmField.startsWith("bun@") ||
         fs.existsSync(path.join(absRepo, "bun.lock")) ||
         fs.existsSync(path.join(absRepo, "bun.lockb")) ||
-        scriptsBlob.includes("bun ");
-      const runner = hasBun ? "bun" : "npm";
-      stack.add(hasBun ? "Bun" : "Node.js");
+        scriptsBlob.includes("bun ")
+      ) {
+        runner = "bun";
+      } else if (pmField.startsWith("pnpm@") || fs.existsSync(path.join(absRepo, "pnpm-lock.yaml"))) {
+        runner = "pnpm";
+      } else if (pmField.startsWith("yarn@") || fs.existsSync(path.join(absRepo, "yarn.lock"))) {
+        runner = "yarn";
+      }
+
+      stack.add(runner === "bun" ? "Bun" : "Node.js");
+      if (runner === "pnpm") tools.add("pnpm");
+      if (runner === "yarn") tools.add("Yarn");
+
       const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
       if (
         deps.typescript ||
@@ -746,8 +1046,19 @@ export function scanRepo(
       if (deps.firebase || deps["firebase-admin"]) tools.add("Firebase");
       if (deps.three) stack.add("Three.js");
       if (deps.electron) stack.add("Electron");
-      if (pkg.scripts?.build) buildCmd = `${runner} run build`;
-      if (pkg.scripts?.test) testCmd = `${runner} test`;
+
+      if (pkg.scripts?.build) {
+        buildCmd = runner === "yarn" ? "yarn build" : `${runner} run build`;
+      }
+      if (pkg.scripts?.test) {
+        const rawTestScript = String(pkg.scripts.test).trim();
+        if (runner === "bun") {
+          // `bun test` invokes Bun's built-in test runner directly, bypassing package.json scripts.test!
+          testCmd = /^bun\s+test(?:\s|$)/.test(rawTestScript) ? "bun test" : "bun run test";
+        } else {
+          testCmd = `${runner} test`;
+        }
+      }
       if (pkg.main && fs.existsSync(path.join(absRepo, pkg.main))) entryPoints.push(pkg.main);
     } catch {}
   }
@@ -830,7 +1141,7 @@ export function scanRepo(
       for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
         if (!ent.isFile() || !ent.name.endsWith(".md")) continue;
         const c = parseCardMd(path.join(skillsDir, ent.name), home);
-        if (c && c.status === "active" && c.visibility !== "private") {
+        if (c && c.status === "active" && !isSkillEffectivelyPrivate(home, c)) {
           existingPublicByTitle.add(slugify(c.title));
         }
       }
@@ -853,6 +1164,7 @@ export function scanRepo(
         skillPath: ds.path,
         triggerWhen: isPrivate ? "When working in this project" : `When working in ${project}`,
         lastVerified: todayIso(),
+        author: "memtree-scan",
       });
     }
   };
@@ -871,14 +1183,16 @@ export function scanRepo(
     "flutter/dart",
     "android/gradle",
   ]);
-  const DETECTABLE_TOOLS = new Set(["vite", "tailwind css", "firebase", "docker", "cargo", "uv", "gradle"]);
+  const DETECTABLE_TOOLS = new Set(["vite", "tailwind css", "firebase", "docker", "cargo", "uv", "gradle", "pnpm", "yarn"]);
 
   if (!existing && opts.initProfile) {
-    registerDetectedSkills(false);
+    const initVis = opts.visibility ?? "public";
     upsertProjectProfile(home, project, {
       purpose: `${project} repository (auto-bootstrapped — fill in 1-line purpose)`,
       status: "active",
+      visibility: initVis,
       repoPath: absRepo,
+      repoRemote: gitRemote,
       stack: detectedStack,
       tools: detectedTools,
       entryPoints,
@@ -888,10 +1202,11 @@ export function scanRepo(
       lastCommit: gitHead,
       lastVerified: todayIso(),
     });
+    registerDetectedSkills(initVis === "private");
     profileCreated = true;
     saveProjectDrift(home, project, []);
   } else if (existing) {
-    // Bidirectional diff: added AND removed manifest-detectable stack/tools, changed commands, local skills, git HEAD
+    // Bidirectional diff: added AND removed manifest-detectable stack/tools, changed commands, local skills, major git divergence
     const exStack = new Set(existing.stack.map((s) => s.toLowerCase()));
     const detStack = new Set(detectedStack.map((s) => s.toLowerCase()));
     const addedStack = detectedStack.filter((s) => !exStack.has(s.toLowerCase()));
@@ -911,13 +1226,15 @@ export function scanRepo(
     if (addedTools.length > 0) drift.push(`Tools added: ${addedTools.join(", ")}`);
     if (removedTools.length > 0) drift.push(`Tools no longer in manifest: ${removedTools.join(", ")}`);
 
-    if (buildCmd && existing.buildCmd && buildCmd !== existing.buildCmd) {
+    const isCustomBuild = Boolean(existing.buildCmd && !AUTO_BUILD_CMDS.has(existing.buildCmd));
+    if (buildCmd && existing.buildCmd && buildCmd !== existing.buildCmd && !isCustomBuild) {
       drift.push(`build_cmd changed: profile='${existing.buildCmd}' vs manifest='${buildCmd}'`);
     } else if (buildCmd && !existing.buildCmd) {
       drift.push(`build_cmd detected: '${buildCmd}'`);
     }
 
-    if (testCmd && existing.testCmd && testCmd !== existing.testCmd) {
+    const isCustomTest = Boolean(existing.testCmd && !AUTO_TEST_CMDS.has(existing.testCmd));
+    if (testCmd && existing.testCmd && testCmd !== existing.testCmd && !isCustomTest) {
       drift.push(`test_cmd changed: profile='${existing.testCmd}' vs manifest='${testCmd}'`);
     } else if (testCmd && !existing.testCmd) {
       drift.push(`test_cmd detected: '${testCmd}'`);
@@ -937,9 +1254,30 @@ export function scanRepo(
     if (addedSkills.length > 0) drift.push(`Local skills added: ${addedSkills.join(", ")}`);
     if (removedSkills.length > 0) drift.push(`Local skills missing: ${removedSkills.join(", ")}`);
 
-    if (gitHead && existing.lastCommit && gitHead.split(" ")[0] !== existing.lastCommit.split(" ")[0]) {
-      drift.push(`Git HEAD moved: '${existing.lastCommit.split(" ")[0]}' -> '${gitHead}'`);
+    // Only alert git drift on significant divergence (>= threshold commits or non-ancestor rebase), not every single commit
+    if (gitHead && existing.lastCommit) {
+      const oldHash = existing.lastCommit.split(" ")[0];
+      const newHash = gitHead.split(" ")[0];
+      if (oldHash && newHash && oldHash !== newHash) {
+        const anc = spawnSync("git", ["-C", absRepo, "merge-base", "--is-ancestor", oldHash, "HEAD"], {
+          encoding: "utf8",
+          timeout: 1500,
+        });
+        if (anc.status === 0) {
+          const cnt = spawnSync("git", ["-C", absRepo, "rev-list", "--count", `${oldHash}..HEAD`], {
+            encoding: "utf8",
+            timeout: 1500,
+          });
+          const ahead = Number.parseInt((cnt.stdout || "").trim(), 10);
+          if (Number.isFinite(ahead) && ahead >= GIT_DRIFT_COMMIT_THRESHOLD) {
+            drift.push(`Git HEAD is ${ahead} commits ahead of verified commit '${oldHash}' (${gitHead})`);
+          }
+        } else if (anc.status === 1) {
+          drift.push(`Git history diverged from verified commit '${oldHash}' -> '${gitHead}'`);
+        }
+      }
     }
+
     const age = daysSinceIso(existing.lastVerified);
     if (age !== null && age > 30) {
       drift.push(`Profile last verified ${age} days ago (${existing.lastVerified})`);
@@ -954,11 +1292,13 @@ export function scanRepo(
       const mergedTools = [...new Set([...detectedTools, ...curatedTools])];
       upsertProjectProfile(home, project, {
         repoPath: absRepo,
+        repoRemote: gitRemote || existing.repoRemote,
         stack: mergedStack,
         tools: mergedTools,
         entryPoints: entryPoints.length ? entryPoints : existing.entryPoints,
-        buildCmd: buildCmd || existing.buildCmd,
-        testCmd: testCmd || existing.testCmd,
+        // Preserve custom user-configured build/test commands during --apply
+        buildCmd: isCustomBuild ? existing.buildCmd : buildCmd || existing.buildCmd,
+        testCmd: isCustomTest ? existing.testCmd : testCmd || existing.testCmd,
         skills: mergedSkills,
         lastCommit: gitHead || existing.lastCommit,
         lastVerified: todayIso(),
@@ -980,6 +1320,7 @@ export function scanRepo(
     detectedTestCmd: testCmd,
     detectedSkills,
     gitHead,
+    gitRemote,
     profileExists: Boolean(existing) || profileCreated,
     profileCreated,
     profileApplied,
@@ -1008,7 +1349,70 @@ export function listMarkdownFiles(home: string): string[] {
   return out;
 }
 
-export function markCardStatus(home: string, targetId: string, newStatus: CardStatus): boolean {
+export function findCardFileById(home: string, targetId: string): { file: string; card: Card } | null {
+  for (const file of listMarkdownFiles(home)) {
+    const card = parseCardMd(file, home);
+    if (card && card.id === targetId) {
+      return { file, card };
+    }
+  }
+  return null;
+}
+
+export function refreshProjectGoal(home: string, project: string): void {
+  const proj = slugify(project);
+  if (proj === "skills" || proj === "global") return;
+  const projDir = path.join(home, "projects", proj);
+  if (!fs.existsSync(projDir)) return;
+  const cards: Card[] = [];
+  for (const ent of fs.readdirSync(projDir, { withFileTypes: true })) {
+    if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name === "PROJECT.md" || ent.name === "GOAL.md") continue;
+    const c = parseCardMd(path.join(projDir, ent.name), home);
+    if (c && c.status === "active") cards.push(c);
+  }
+  cards.sort((a, b) => b.updated - a.updated);
+  let goal = `# ${proj} — Recent Activity\n\nActive cards: ${cards.length}\n\n## Recent Highlights\n`;
+  for (const c of cards.slice(0, 8)) {
+    goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;
+  }
+  fs.writeFileSync(path.join(projDir, "GOAL.md"), goal, "utf8");
+}
+
+export function refreshTrunkMemory(home: string): number {
+  const byProjCount = new Map<string, number>();
+  for (const file of listMarkdownFiles(home)) {
+    if (path.basename(file) === "PROJECT.md") continue;
+    const c = parseCardMd(file, home);
+    if (c && c.status === "active" && c.project !== "skills" && c.project !== "global") {
+      byProjCount.set(c.project, (byProjCount.get(c.project) || 0) + 1);
+    }
+  }
+
+  const profiles = new Map<string, ProjectProfile>();
+  for (const p of listAllProfiles(home)) {
+    profiles.set(p.project, p);
+    if (!byProjCount.has(p.project)) byProjCount.set(p.project, 0);
+  }
+
+  const sortedProjects = [...byProjCount.keys()].sort();
+  let trunk =
+    "# MemTree Index (Trunk)\n\n| Project Branch | Status | Purpose | Active Cards |\n| --- | --- | --- | ---: |\n";
+  for (const proj of sortedProjects) {
+    if (proj === "skills" || proj === "global") continue;
+    const prof = profiles.get(proj);
+    const status = prof?.status || "active";
+    // Private projects are strictly excluded from the shared Trunk index!
+    if (prof?.visibility !== "private") {
+      const purpose = prof?.purpose ? escapeMdCell(prof.purpose.slice(0, 72)) : "_(add via `memtree profile`)_";
+      trunk += `| \`${proj}\` | ${status} | ${purpose} | ${byProjCount.get(proj) || 0} |\n`;
+    }
+  }
+  fs.writeFileSync(path.join(home, "MEMORY.md"), trunk, "utf8");
+  return sortedProjects.filter((p) => p !== "skills" && p !== "global").length;
+}
+
+export function markCardStatus(home: string, targetId: string, newStatus: CardStatus): Card | null {
+  validateCardStatus(newStatus);
   for (const file of listMarkdownFiles(home)) {
     if (path.basename(file) === "PROJECT.md") continue;
     const card = parseCardMd(file, home);
@@ -1016,10 +1420,12 @@ export function markCardStatus(home: string, targetId: string, newStatus: CardSt
       card.status = newStatus;
       card.updated = nowSecs();
       fs.writeFileSync(file, formatCardMd(card), "utf8");
-      return true;
+      refreshProjectGoal(home, card.project);
+      refreshTrunkMemory(home);
+      return card;
     }
   }
-  return false;
+  return null;
 }
 
 export function addCard(
@@ -1037,58 +1443,167 @@ export function addCard(
     triggerWhen?: string | null;
     version?: string | null;
     lastVerified?: string | null;
+    author?: string | null;
+    allowSecrets?: boolean;
   }
 ): Card {
   initVault(home);
+  if (opts.visibility !== undefined) validateVisibility(opts.visibility);
+  assertNoSecrets([opts.title, opts.body, opts.triggerWhen, ...(opts.tags || [])], opts.allowSecrets);
+
   const projSlug = slugify(opts.project);
   const cardType = opts.cardType || "note";
   const dir = cardType === "skill" ? path.join(home, "skills") : path.join(home, "projects", projSlug);
   fs.mkdirSync(dir, { recursive: true });
 
   const ts = nowSecs();
-  const id = `${projSlug}_${hashId(`${projSlug}|${opts.title}|${ts}`)}`;
-  const filename = `${slugify(opts.title)}-${id.slice(-6)}.md`;
-  const fullPath = path.join(dir, filename);
-  const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
-
   const appliesTo = (opts.appliesTo || []).map((p) => (p === "*" ? "*" : slugify(p)));
   const lastVerified = opts.lastVerified || (cardType === "skill" ? todayIso() : null);
-  const visibility: Visibility = opts.visibility || getProjectVisibility(home, projSlug);
+  const author = opts.author !== undefined ? opts.author : process.env.MEMTREE_AUTHOR?.trim() || null;
 
-  const card: Card = {
-    id,
-    title: opts.title,
-    project: projSlug,
-    cardType,
-    status: "active",
-    visibility,
-    tags: opts.tags || [],
-    links: extractWikilinks(opts.body),
-    supersedes: opts.supersedes || null,
-    updated: ts,
-    appliesTo,
-    skillPath: opts.skillPath || null,
-    triggerWhen: opts.triggerWhen || null,
-    version: opts.version || null,
-    lastVerified,
-    body: opts.body,
-    relPath,
-  };
+  let visibility: Visibility = opts.visibility || getProjectVisibility(home, projSlug);
+  if (cardType !== "skill" && projSlug !== "skills" && projSlug !== "global" && getProjectVisibility(home, projSlug) !== "public") {
+    visibility = "private";
+  }
+  if (cardType === "skill" && isSkillEffectivelyPrivate(home, { visibility, project: projSlug, cardType, appliesTo })) {
+    visibility = "private";
+  }
 
-  fs.writeFileSync(fullPath, formatCardMd(card), "utf8");
+  // Generate random unique ID and write exclusively (wx) so addCard NEVER overwrites an existing file
+  let card: Card | null = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const rand = randomHexId(6);
+    const id = `${projSlug}_${rand}`;
+    const filename = `${slugify(opts.title)}-${rand.slice(-6)}.md`;
+    const fullPath = path.join(dir, filename);
+    const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
+    const candidate: Card = {
+      id,
+      title: opts.title,
+      project: projSlug,
+      cardType,
+      status: "active",
+      visibility,
+      tags: opts.tags || [],
+      links: extractWikilinks(opts.body),
+      supersedes: opts.supersedes || null,
+      updated: ts,
+      appliesTo,
+      skillPath: opts.skillPath || null,
+      triggerWhen: opts.triggerWhen || null,
+      version: opts.version || null,
+      lastVerified,
+      author,
+      body: opts.body,
+      relPath,
+    };
+    try {
+      fs.writeFileSync(fullPath, formatCardMd(candidate), { encoding: "utf8", flag: "wx" });
+      card = candidate;
+      break;
+    } catch (err: any) {
+      if (err?.code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  if (!card) {
+    throw new Error("Failed to allocate a unique card filename after 8 attempts.");
+  }
+
   if (card.supersedes) {
     markCardStatus(home, card.supersedes, "superseded");
   }
+  refreshProjectGoal(home, projSlug);
+  refreshTrunkMemory(home);
   return card;
 }
 
-export function appendInbox(home: string, project: string, text: string): void {
+export function editCard(
+  home: string,
+  targetId: string,
+  patch: {
+    title?: string;
+    cardType?: string;
+    status?: CardStatus;
+    visibility?: Visibility;
+    body?: string;
+    tags?: string[];
+    appliesTo?: string[];
+    skillPath?: string | null;
+    triggerWhen?: string | null;
+    version?: string | null;
+    lastVerified?: string | null;
+    author?: string | null;
+    allowSecrets?: boolean;
+  }
+): Card {
   initVault(home);
+  if (patch.visibility !== undefined) validateVisibility(patch.visibility);
+  if (patch.status !== undefined) validateCardStatus(patch.status);
+  assertNoSecrets([patch.title, patch.body, patch.triggerWhen, ...(patch.tags || [])], patch.allowSecrets);
+
+  const found = findCardFileById(home, targetId);
+  if (!found) throw new Error(`Card not found: ${targetId}`);
+  if (path.basename(found.file) === "PROJECT.md") {
+    throw new Error(`Card ${targetId} is a PROJECT.md profile; use profile update instead.`);
+  }
+
+  const existing = found.card;
+  const body = patch.body !== undefined ? patch.body : existing.body;
+  const updatedCard: Card = {
+    ...existing,
+    title: patch.title !== undefined ? patch.title : existing.title,
+    cardType: patch.cardType !== undefined ? patch.cardType : existing.cardType,
+    status: patch.status !== undefined ? patch.status : existing.status,
+    visibility: patch.visibility !== undefined ? patch.visibility : existing.visibility,
+    body,
+    tags: patch.tags !== undefined ? patch.tags : existing.tags,
+    links: extractWikilinks(body),
+    appliesTo:
+      patch.appliesTo !== undefined
+        ? patch.appliesTo.map((p) => (p === "*" ? "*" : slugify(p)))
+        : existing.appliesTo,
+    skillPath: patch.skillPath !== undefined ? patch.skillPath : existing.skillPath,
+    triggerWhen: patch.triggerWhen !== undefined ? patch.triggerWhen : existing.triggerWhen,
+    version: patch.version !== undefined ? patch.version : existing.version,
+    lastVerified: patch.lastVerified !== undefined ? patch.lastVerified : existing.lastVerified,
+    author: patch.author !== undefined ? patch.author : existing.author,
+    updated: nowSecs(),
+  };
+
+  fs.writeFileSync(found.file, formatCardMd(updatedCard), "utf8");
+  refreshProjectGoal(home, updatedCard.project);
+  refreshTrunkMemory(home);
+  return updatedCard;
+}
+
+export function deleteCard(home: string, targetId: string): { id: string; relPath: string; project: string } {
+  initVault(home);
+  const found = findCardFileById(home, targetId);
+  if (!found) throw new Error(`Card not found: ${targetId}`);
+  if (path.basename(found.file) === "PROJECT.md") {
+    throw new Error(`Refusing to delete PROJECT.md profile (${targetId}); archive it with status="archived" instead.`);
+  }
+  fs.unlinkSync(found.file);
+  refreshProjectGoal(home, found.card.project);
+  refreshTrunkMemory(home);
+  return { id: found.card.id, relPath: found.card.relPath, project: found.card.project };
+}
+
+export function appendInbox(
+  home: string,
+  project: string,
+  text: string,
+  opts: { author?: string | null; allowSecrets?: boolean } = {}
+): void {
+  initVault(home);
+  assertNoSecrets([text], opts.allowSecrets);
   const qPath = path.join(home, "inbox", "queue.jsonl");
   const entry: InboxEntry = {
     ts: nowSecs(),
     project: slugify(project),
     text: text.trim(),
+    author: opts.author !== undefined ? opts.author : process.env.MEMTREE_AUTHOR?.trim() || null,
   };
   fs.appendFileSync(qPath, JSON.stringify(entry) + "\n", "utf8");
 }
@@ -1099,15 +1614,40 @@ export function runDream(
 ): { digested: number; projectsRefreshed: number; driftAlerts: Array<{ project: string; drift: string[] }> } {
   initVault(home);
   let digested = 0;
-  const qPath = path.join(home, "inbox", "queue.jsonl");
+  const inboxDir = path.join(home, "inbox");
+  const qPath = path.join(inboxDir, "queue.jsonl");
+
+  // Atomically rename queue.jsonl before reading so concurrent inbox appends are never lost
+  const processingFiles: string[] = [];
+  if (fs.existsSync(inboxDir)) {
+    for (const ent of fs.readdirSync(inboxDir, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.startsWith("processing-") && ent.name.endsWith(".jsonl.tmp")) {
+        processingFiles.push(path.join(inboxDir, ent.name));
+      }
+    }
+  }
   if (fs.existsSync(qPath)) {
-    const lines = fs.readFileSync(qPath, "utf8").split(/\r?\n/);
-    const seen = new Set<string>();
+    try {
+      const stat = fs.statSync(qPath);
+      if (stat.size > 0) {
+        const tmpPath = path.join(inboxDir, `processing-${Date.now()}-${randomHexId(4)}.jsonl.tmp`);
+        fs.renameSync(qPath, tmpPath);
+        processingFiles.push(tmpPath);
+      }
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+  }
+
+  const seen = new Set<string>();
+  for (const procFile of processingFiles) {
+    if (!fs.existsSync(procFile)) continue;
+    const lines = fs.readFileSync(procFile, "utf8").split(/\r?\n/);
     for (const line of lines) {
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line) as InboxEntry;
-        const norm = entry.text.trim();
+        const norm = (entry.text || "").trim();
         if (norm.length < 8) continue;
         const sig = hashId(`${entry.project}|${norm}`);
         if (seen.has(sig)) continue;
@@ -1119,33 +1659,19 @@ export function runDream(
           cardType: "note",
           body: norm,
           tags: ["inbox"],
+          author: entry.author || "inbox",
+          allowSecrets: true, // Already checked on appendInbox; never drop queued notes during dream
         });
         digested++;
       } catch {}
     }
-    fs.writeFileSync(qPath, "", "utf8");
+    fs.rmSync(procFile, { force: true });
   }
 
-  const byProj = new Map<string, Card[]>();
-  for (const file of listMarkdownFiles(home)) {
-    if (path.basename(file) === "PROJECT.md") continue;
-    const c = parseCardMd(file, home);
-    if (c && c.status === "active") {
-      const list = byProj.get(c.project) || [];
-      list.push(c);
-      byProj.set(c.project, list);
-    }
-  }
-
-  const profiles = new Map<string, ProjectProfile>();
-  for (const p of listAllProfiles(home)) {
-    profiles.set(p.project, p);
-    if (!byProj.has(p.project)) byProj.set(p.project, []);
-  }
-
+  const profiles = listAllProfiles(home);
   const driftAlerts: Array<{ project: string; drift: string[] }> = [];
   if (opts.scanRepos) {
-    for (const prof of profiles.values()) {
+    for (const prof of profiles) {
       const localPath = getLocalRepoPath(home, prof.project);
       if (localPath && fs.existsSync(localPath)) {
         try {
@@ -1158,49 +1684,39 @@ export function runDream(
     }
   }
 
-  const sortedProjects = [...byProj.keys()].sort();
-  let trunk =
-    "# MemTree Index (Trunk)\n\n| Project Branch | Status | Purpose | Active Cards |\n| --- | --- | --- | ---: |\n";
-  let projectsRefreshed = 0;
-
-  for (const proj of sortedProjects) {
-    if (proj === "skills" || proj === "global") continue;
-    const cards = byProj.get(proj)!;
-    cards.sort((a, b) => b.updated - a.updated);
-    const prof = profiles.get(proj);
-    const status = prof?.status || "active";
-
-    // Private projects are strictly excluded from the shared Trunk index!
-    if (prof?.visibility !== "private") {
-      const purpose = prof?.purpose ? escapeMdCell(prof.purpose.slice(0, 72)) : "_(add via `memtree profile`)_";
-      trunk += `| \`${proj}\` | ${status} | ${purpose} | ${cards.length} |\n`;
-    }
-
-    const projDir = path.join(home, "projects", proj);
-    fs.mkdirSync(projDir, { recursive: true });
-    let goal = `# ${proj} — Recent Activity\n\nActive cards: ${cards.length}\n\n## Recent Highlights\n`;
-    for (const c of cards.slice(0, 8)) {
-      goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;
-    }
-    fs.writeFileSync(path.join(projDir, "GOAL.md"), goal, "utf8");
-    projectsRefreshed++;
+  const allProjects = new Set<string>();
+  for (const p of profiles) allProjects.add(p.project);
+  for (const file of listMarkdownFiles(home)) {
+    if (path.basename(file) === "PROJECT.md") continue;
+    const c = parseCardMd(file, home);
+    if (c && c.project !== "skills" && c.project !== "global") allProjects.add(c.project);
   }
 
-  fs.writeFileSync(path.join(home, "MEMORY.md"), trunk, "utf8");
+  for (const proj of [...allProjects].sort()) {
+    refreshProjectGoal(home, proj);
+  }
+  const projectsRefreshed = refreshTrunkMemory(home);
   return { digested, projectsRefreshed, driftAlerts };
+}
+
+function truncateToChars(text: string, maxChars: number, suffix = "…"): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= suffix.length) return text.slice(0, maxChars);
+  return text.slice(0, maxChars - suffix.length).trimEnd() + suffix;
 }
 
 /**
  * Token-budgeted, Identity-First Wake-Up:
- * Enforces `budget` tokens (default 600) by prioritizing:
- *   1. Active Project Identity (`PROJECT.md`) + Drift Alerts (never dropped)
+ * Strictly enforces `budget` tokens (default 600) by prioritizing:
+ *   1. Active Project Identity (`PROJECT.md`) + Drift Alerts (highest priority)
  *   2. Mapped Canonical Skills (`skills/*.md`)
  *   3. `USER.md`
  *   4. `MEMORY.md` Trunk table (excludes private projects; trims excess rows if over budget)
  *   5. `GOAL.md` Recent Activity highlights (trimmed first if over budget)
  */
 export function wakeContext(home: string, opts: { project?: string; cwd?: string; budget?: number } = {}): string {
-  const maxTokens = opts.budget ?? 600;
+  const maxTokens = Math.max(1, opts.budget ?? 600);
   const maxChars = maxTokens * 4;
   const resolvedProject = opts.project
     ? slugify(opts.project)
@@ -1257,7 +1773,7 @@ export function wakeContext(home: string, opts: { project?: string; cwd?: string
     }
   }
 
-  // Assemble in display order, enforcing token budget cleanly
+  // Assemble in display order, strictly enforcing token budget (out.length <= maxChars)
   const assemble = (u: string, t: string, id: string, dr: string, sk: string, g: string) =>
     [u, t, id, dr, sk, g].filter(Boolean).join("\n\n") + "\n";
 
@@ -1275,14 +1791,14 @@ export function wakeContext(home: string, opts: { project?: string; cwd?: string
     if (out.length <= maxChars) return out;
   }
 
-  // Step 2: Trim Trunk table rows (keep header + active project row + as many rows as fit)
+  // Step 2: Trim Trunk table rows (keep header + as many rows as fit + omitted summary)
   if (trunkBlock) {
     const tLines = trunkBlock.split(/\r?\n/);
     const header = tLines.slice(0, 4);
     const rows = tLines.slice(4).filter((l) => l.startsWith("|"));
     const kept: string[] = [];
     for (const row of rows) {
-      const candidate = [...header, ...kept, row, `| _(+${rows.length - kept.length - 1} more)_ | | | |`].join("\n");
+      const candidate = [...header, ...kept, row, `| _(+${rows.length - kept.length - 1} more projects)_ | | Run \`memtree status\` | |`].join("\n");
       if (assemble(userBlock, candidate, identityBlock, driftBlock, skillsBlock, goalBlock).length <= maxChars) {
         kept.push(row);
       } else {
@@ -1298,10 +1814,47 @@ export function wakeContext(home: string, opts: { project?: string; cwd?: string
     if (out.length <= maxChars) return out;
   }
 
-  // Step 3: Trim USER.md if still over budget (never drop active PROJECT.md identity or drift alerts!)
-  if (userBlock && identityBlock) {
-    userBlock = "";
+  // Step 3: Trim USER.md (truncate to remaining space, or drop if identityBlock needs the room)
+  if (userBlock) {
+    const withoutUserLen = assemble("", trunkBlock, identityBlock, driftBlock, skillsBlock, goalBlock).length;
+    const availForUser = maxChars - withoutUserLen - (withoutUserLen > 1 ? 2 : 0);
+    if (availForUser >= 64) {
+      userBlock = truncateToChars(userBlock, availForUser, "\n… (USER.md truncated to budget)");
+    } else if (identityBlock || trunkBlock) {
+      userBlock = "";
+    } else {
+      userBlock = truncateToChars(userBlock, Math.max(0, maxChars - 1), "…");
+    }
     out = assemble(userBlock, trunkBlock, identityBlock, driftBlock, skillsBlock, goalBlock);
+    if (out.length <= maxChars) return out;
+  }
+
+  // Step 4: Trim skills line by line if still over budget
+  if (skillsBlock) {
+    const sLines = skillsBlock.split(/\r?\n/);
+    while (sLines.length > 1 && assemble(userBlock, trunkBlock, identityBlock, driftBlock, sLines.join("\n"), goalBlock).length > maxChars) {
+      sLines.pop();
+    }
+    skillsBlock = sLines.length > 1 ? sLines.join("\n") : "";
+    out = assemble(userBlock, trunkBlock, identityBlock, driftBlock, skillsBlock, goalBlock);
+    if (out.length <= maxChars) return out;
+  }
+
+  // Step 5: Drop Trunk completely if still over budget (preserve active identity + drift)
+  if (trunkBlock && (identityBlock || driftBlock)) {
+    trunkBlock = "";
+    out = assemble(userBlock, trunkBlock, identityBlock, driftBlock, skillsBlock, goalBlock);
+    if (out.length <= maxChars) return out;
+  }
+
+  // Step 6: Hard cap final output to strictly respect maxChars
+  if (out.length > maxChars) {
+    const suffix = "\n… (truncated to budget)\n";
+    if (maxChars > suffix.length + 10) {
+      out = out.slice(0, maxChars - suffix.length).trimEnd() + suffix;
+    } else {
+      out = out.slice(0, maxChars);
+    }
   }
   return out;
 }
@@ -1354,8 +1907,14 @@ export function importMempalaceExport(home: string, exportDir: string): { import
 
         const firstLine = body.split(/\r?\n/).find((l) => l.trim().length > 0) || `${wing} ${room}`;
         const title = firstLine.replace(/^#+\s*/, "").trim().slice(0, 72) || `${wing} ${room}`;
-        const suffix = drawerId.length >= 12 ? drawerId.slice(-12) : sig;
-        const cardId = `${wing}_${suffix}`;
+        let suffix = drawerId.length >= 12 ? drawerId.slice(-12) : sig;
+        let cardId = `${wing}_${suffix}`;
+        let outPath = path.join(projDir, `${cardId}.md`);
+        if (fs.existsSync(outPath)) {
+          suffix = randomHexId(6);
+          cardId = `${wing}_${suffix}`;
+          outPath = path.join(projDir, `${cardId}.md`);
+        }
         const card: Card = {
           id: cardId,
           title,
@@ -1372,10 +1931,11 @@ export function importMempalaceExport(home: string, exportDir: string): { import
           triggerWhen: null,
           version: null,
           lastVerified: null,
+          author: "mempalace",
           body,
           relPath: `projects/${wing}/${cardId}.md`,
         };
-        fs.writeFileSync(path.join(projDir, `${cardId}.md`), formatCardMd(card), "utf8");
+        fs.writeFileSync(outPath, formatCardMd(card), { encoding: "utf8", flag: "wx" });
         imported++;
       }
     }

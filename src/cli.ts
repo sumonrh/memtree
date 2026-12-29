@@ -26,6 +26,7 @@ const VALUE_FLAGS = new Set([
   "--visibility",
   "--milestone",
   "--repo-path",
+  "--repo-remote",
   "--stack",
   "--tools",
   "--entry-points",
@@ -36,6 +37,7 @@ const VALUE_FLAGS = new Set([
   "--skill",
   "--skills",
   "--notes",
+  "--author",
 ]);
 
 function flagVal(args: string[], name: string): string | undefined {
@@ -88,20 +90,26 @@ USAGE:
 COMMANDS:
   init                                    Initialize Markdown vault & SQLite FTS5 index
   profile --project <p> [--purpose ...] [--status active|paused|archived]
-          [--visibility public|private] [--milestone ...] [--repo-path <dir>]
+          [--visibility public|private] [--milestone ...] [--repo-path <dir>] [--repo-remote <url>]
           [--stack a,b] [--tools a,b] [--entry-points a,b] [--build-cmd "..."]
           [--test-cmd "..."] [--constraints "a;b"] [--skills s1,s2] [--skill <name>]
-          [--next-step "..."] [--verified YYYY-MM-DD]
+          [--next-step "..."] [--verified YYYY-MM-DD] [--allow-secrets]
   add --project <p> --title <t> --body <b> [--type decision|fix|goal|note|skill]
       [--visibility public|private] [--tags a,b] [--supersedes <id>]
-      [--applies-to p1,p2] [--path <p>] [--trigger "..."] [--version <v>] [--verified YYYY-MM-DD]
+      [--applies-to p1,p2] [--path <p>] [--trigger "..."] [--version <v>]
+      [--verified YYYY-MM-DD] [--author <name>] [--allow-secrets]
+  edit <id> [--title <t>] [--body <b>] [--type <type>] [--status active|paused|archived|superseded]
+       [--visibility public|private] [--tags a,b] [--applies-to p1,p2] [--path <p>]
+       [--trigger "..."] [--version <v>] [--verified YYYY-MM-DD] [--author <name>] [--allow-secrets]
+  delete <id>                             Delete a memory card from disk and index
   search <query> [--project <p>] [--limit 6] [--budget 400] [--include-superseded] [--include-private] [--json]
   wake [--project <p> | --cwd <dir>] [--budget 600]
                                           Token-budgeted identity-first wake-up
-  scan <repo-dir> [--project <p>] [--init-profile] [--apply] [--json]
+  scan <repo-dir> [--project <p>] [--visibility public|private] [--init-profile] [--apply] [--json]
                                           Bidirectional manifest & git HEAD drift scan / bootstrap / apply
   read <id>                               Read full Markdown card by ID
-  inbox --project <p> <text>              <1ms non-blocking capture to inbox/queue.jsonl
+  inbox --project <p> [--author <name>] [--allow-secrets] <text>
+                                          <1ms non-blocking capture to inbox/queue.jsonl
   dream [--scan]                          Digest inbox, refresh MEMORY.md/GOAL.md (preserves PROJECT.md), rebuild index
   index                                   Rebuild local SQLite FTS5 index from Markdown files
   status                                  Show vault statistics & disk usage
@@ -118,7 +126,7 @@ Memory vault: \`${h}\` (Git-synced Markdown; local \`.index/\` is gitignored).
 
 1. **Identity-First Recall:** At session start or before guessing prior decisions, call \`memtree_wake\` (with \`cwd\` or \`project\`) or \`memtree_search\`. Check \`PROJECT.md\` for canonical stack, tools, mapped skills, build/test commands, hard constraints, and any drift alerts.
 2. **Maintain Pinned Profiles & Skills:** Keep \`projects/<repo>/PROJECT.md\` current with \`memtree_profile\` (mark sensitive repos \`visibility: private\` so they never leak into the shared Trunk or unscoped search). Check/apply manifest drift with \`memtree_scan\`. Register canonical skills in \`skills/\` with \`applies_to\`, \`path\`, \`trigger\`, and \`last_verified\`.
-3. **Active Memory (Lasting Value Only):** Save architectural decisions and non-obvious bug fixes via \`memtree_add\` with \`[[wikilinks]]\`; pass \`supersedes\` when replacing an old decision so stale facts stop surfacing.`);
+3. **Active Memory (Lasting Value Only):** Save architectural decisions and non-obvious bug fixes via \`memtree_add\` with \`[[wikilinks]]\`; pass \`supersedes\` when replacing an old decision so stale facts stop surfacing. Use \`memtree_edit\` / \`memtree_delete\` to correct or remove bad notes.`);
 }
 
 async function main(): Promise<void> {
@@ -166,10 +174,9 @@ async function main(): Promise<void> {
       const project = flagVal(sub, "--project") || positionals(sub)[0];
       if (!project) throw new Error("Missing --project <name>");
       const statusRaw = flagVal(sub, "--status");
-      const status =
-        statusRaw === "active" || statusRaw === "paused" || statusRaw === "archived" ? statusRaw : undefined;
+      const status = statusRaw !== undefined ? vault.validateProjectStatus(statusRaw) : undefined;
       const visRaw = flagVal(sub, "--visibility");
-      const visibility = visRaw === "public" || visRaw === "private" ? visRaw : undefined;
+      const visibility = visRaw !== undefined ? vault.validateVisibility(visRaw) : undefined;
       const constraintsRaw = flagVal(sub, "--constraints");
       const constraints =
         constraintsRaw !== undefined
@@ -185,6 +192,7 @@ async function main(): Promise<void> {
         visibility,
         milestone: flagVal(sub, "--milestone"),
         repoPath: flagVal(sub, "--repo-path"),
+        repoRemote: flagVal(sub, "--repo-remote"),
         stack: splitList(flagVal(sub, "--stack")),
         tools: splitList(flagVal(sub, "--tools")),
         entryPoints: splitList(flagVal(sub, "--entry-points")),
@@ -196,10 +204,11 @@ async function main(): Promise<void> {
         nextStep: flagVal(sub, "--next-step"),
         lastVerified: flagVal(sub, "--verified"),
         notes: flagVal(sub, "--notes"),
+        allowSecrets: hasFlag(sub, "--allow-secrets"),
       });
       const db = idx.openDb(home);
       const pCard = vault.parseCardMd(path.join(home, "projects", prof.project, "PROJECT.md"), home);
-      if (pCard) idx.upsertCard(db, pCard);
+      if (pCard) idx.upsertCard(db, pCard, home);
       db.close();
       console.log(`Saved pinned profile -> projects/${prof.project}/PROJECT.md (${prof.status}, ${prof.visibility})`);
       break;
@@ -211,7 +220,7 @@ async function main(): Promise<void> {
       if (!title || !body) throw new Error("Missing --title or --body");
       const cardType = flagVal(sub, "--type") || "note";
       const visRaw = flagVal(sub, "--visibility");
-      const visibility = visRaw === "public" || visRaw === "private" ? visRaw : undefined;
+      const visibility = visRaw !== undefined ? vault.validateVisibility(visRaw) : undefined;
       const tags = splitList(flagVal(sub, "--tags")) || [];
       const appliesTo = splitList(flagVal(sub, "--applies-to")) || [];
       const supersedes = flagVal(sub, "--supersedes") || null;
@@ -228,11 +237,51 @@ async function main(): Promise<void> {
         triggerWhen: flagVal(sub, "--trigger") || null,
         version: flagVal(sub, "--version") || null,
         lastVerified: flagVal(sub, "--verified") || null,
+        author: flagVal(sub, "--author"),
+        allowSecrets: hasFlag(sub, "--allow-secrets"),
       });
       const db = idx.openDb(home);
-      idx.upsertCard(db, card);
+      idx.upsertCard(db, card, home);
       db.close();
       console.log(`Saved [${card.id}] -> ${card.relPath}`);
+      break;
+    }
+    case "edit": {
+      const id = positionals(sub)[0];
+      if (!id) throw new Error("Missing card id. Usage: memtree edit <id> [options]");
+      const visRaw = flagVal(sub, "--visibility");
+      const visibility = visRaw !== undefined ? vault.validateVisibility(visRaw) : undefined;
+      const statusRaw = flagVal(sub, "--status");
+      const status = statusRaw !== undefined ? vault.validateCardStatus(statusRaw) : undefined;
+      const updated = vault.editCard(home, id, {
+        title: flagVal(sub, "--title"),
+        body: flagVal(sub, "--body"),
+        cardType: flagVal(sub, "--type"),
+        status,
+        visibility,
+        tags: splitList(flagVal(sub, "--tags")),
+        appliesTo: splitList(flagVal(sub, "--applies-to")),
+        skillPath: flagVal(sub, "--path"),
+        triggerWhen: flagVal(sub, "--trigger"),
+        version: flagVal(sub, "--version"),
+        lastVerified: flagVal(sub, "--verified"),
+        author: flagVal(sub, "--author"),
+        allowSecrets: hasFlag(sub, "--allow-secrets"),
+      });
+      const db = idx.openDb(home);
+      idx.upsertCard(db, updated, home);
+      db.close();
+      console.log(`Updated [${updated.id}] -> ${updated.relPath}`);
+      break;
+    }
+    case "delete": {
+      const id = positionals(sub)[0];
+      if (!id) throw new Error("Missing card id. Usage: memtree delete <id>");
+      const res = vault.deleteCard(home, id);
+      const db = idx.openDb(home);
+      idx.deleteCardFromIndex(db, res.id);
+      db.close();
+      console.log(`Deleted [${res.id}] (${res.relPath})`);
       break;
     }
     case "search": {
@@ -254,8 +303,9 @@ async function main(): Promise<void> {
           const staleTag = h.stale ? " [STALE]" : "";
           const privTag = h.visibility === "private" ? " [PRIVATE]" : "";
           const skillMeta = h.skillPath ? ` | path: ${h.skillPath}` : "";
+          const authorMeta = h.author ? ` | by: ${h.author}` : "";
           console.log(
-            `  ${i + 1}. [${h.project} / ${h.cardType}] ${h.title}${privTag}${staleTag} (id: ${h.id}, via: ${h.via}, score: ${h.score.toFixed(2)}${skillMeta})\n     ${h.snippet}`
+            `  ${i + 1}. [${h.project} / ${h.cardType}] ${h.title}${privTag}${staleTag} (id: ${h.id}, via: ${h.via}, score: ${h.score.toFixed(2)}${skillMeta}${authorMeta})\n     ${h.snippet}`
           );
         });
       }
@@ -277,11 +327,13 @@ async function main(): Promise<void> {
       const project = flagVal(sub, "--project");
       const initProfile = hasFlag(sub, "--init-profile");
       const apply = hasFlag(sub, "--apply");
-      const report = vault.scanRepo(home, repoDir, { project, initProfile, apply });
+      const visRaw = flagVal(sub, "--visibility");
+      const visibility = visRaw !== undefined ? vault.validateVisibility(visRaw) : undefined;
+      const report = vault.scanRepo(home, repoDir, { project, initProfile, apply, visibility });
       if (report.profileCreated || report.profileApplied) {
         const db = idx.openDb(home);
         const pCard = vault.parseCardMd(path.join(home, "projects", report.project, "PROJECT.md"), home);
-        if (pCard) idx.upsertCard(db, pCard);
+        if (pCard) idx.upsertCard(db, pCard, home);
         db.close();
       }
       if (hasFlag(sub, "--json")) {
@@ -291,7 +343,7 @@ async function main(): Promise<void> {
         console.log(`  Stack:  ${report.detectedStack.join(", ") || "(none)"}`);
         console.log(`  Tools:  ${report.detectedTools.join(", ") || "(none)"}`);
         console.log(`  Build:  ${report.detectedBuildCmd || "n/a"} | Test: ${report.detectedTestCmd || "n/a"}`);
-        console.log(`  Git:    ${report.gitHead || "(not a git repo)"}`);
+        console.log(`  Git:    ${report.gitHead || "(not a git repo)"}${report.gitRemote ? ` (${report.gitRemote})` : ""}`);
         if (report.detectedSkills.length > 0) {
           console.log(`  Skills: ${report.detectedSkills.map((s) => `${s.name} (${s.path})`).join(", ")}`);
         }
@@ -315,14 +367,18 @@ async function main(): Promise<void> {
       if (!id) throw new Error("Missing card id");
       const c = idx.readCardById(home, id);
       if (!c) throw new Error(`Card not found: ${id}`);
-      console.log(`# ${c.title} (${c.project} / ${c.cardType})\n\n${c.body}`);
+      const authorLine = c.author ? ` | author: ${c.author}` : "";
+      console.log(`# ${c.title} (${c.project} / ${c.cardType}${authorLine})\n\n${c.body}`);
       break;
     }
     case "inbox": {
       const project = flagVal(sub, "--project") || "global";
       const text = positionals(sub).join(" ").trim();
       if (!text) throw new Error('Usage: memtree inbox --project <p> "<text>"');
-      vault.appendInbox(home, project, text);
+      vault.appendInbox(home, project, text, {
+        author: flagVal(sub, "--author"),
+        allowSecrets: hasFlag(sub, "--allow-secrets"),
+      });
       console.log(`Queued into inbox (${project})`);
       break;
     }

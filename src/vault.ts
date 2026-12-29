@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -48,6 +49,8 @@ export interface ProjectProfile {
   lastCommit: string;
   skills: string[]; // Canonical skill slugs/titles referencing skills/*.md (single source of truth)
   notes: string;
+  extraFrontmatter: string[]; // Custom frontmatter key: value lines preserved verbatim
+  extraHeaderLines: string[]; // Custom hand-written lines above the first ## section preserved verbatim
   extraSections: string[]; // Hand-written Markdown ## sections preserved verbatim across updates
 }
 
@@ -113,11 +116,24 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   { name: "Private key block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/ },
   { name: "AWS access key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
   { name: "GitHub token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { name: "GitLab token", re: /\bglpat-[A-Za-z0-9_-]{20,}\b/ },
   { name: "Slack token", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
-  { name: "Anthropic/OpenAI API key", re: /\bsk-(?:ant-api\d*-|proj-)[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{32,}\b/ },
+  {
+    name: "Anthropic/OpenAI API key",
+    re: /\bsk-(?:ant-api\d*-|proj-|svcacct-|admin-)[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9_-]{32,}\b/,
+  },
   { name: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
   { name: "Stripe live key", re: /\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b/ },
-  { name: "Database URL with credentials", re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:[^@\s/]+@[^\s/]+/i },
+  { name: "Azure key / connection string", re: /\bAccountKey=[A-Za-z0-9+/=]{40,}\b|\bSharedAccessSignature=[^\s;]{20,}/ },
+  { name: "JWT token", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  {
+    name: "Database URL with credentials",
+    re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:[^@\s/]+@[^\s/]+/i,
+  },
+  {
+    name: "Hardcoded password or secret assignment",
+    re: /\b(?:password|passwd|db_pass(?:word)?|client_secret|api_secret|api_key|access_token|auth_token|secret_key)\s*(?:=|:)\s*["']?(?!\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true\b)[^\s"'`,;]{8,}["']?/i,
+  },
 ];
 
 export function detectSecrets(text: string): string[] {
@@ -138,7 +154,7 @@ export function assertNoSecrets(texts: Array<string | null | undefined>, allowSe
   }
   if (found.size > 0) {
     throw new Error(
-      `Refused to save potential secret(s) into plain-text Markdown vault: ${[...found].join(", ")}. Redact the secret or pass --allow-secrets / allow_secrets=true to override.`
+      `Refused to save potential secret(s) into plain-text Markdown vault: ${[...found].join(", ")}. Redact the secret or pass --allow-secrets via CLI to override.`
     );
   }
 }
@@ -297,7 +313,11 @@ export function initVault(home: string): void {
   }
   const gitignore = path.join(home, ".gitignore");
   if (!fs.existsSync(gitignore)) {
-    fs.writeFileSync(gitignore, ".index/\ninbox/queue.jsonl\ninbox/*.tmp\n.env\n.env.*\n", "utf8");
+    fs.writeFileSync(
+      gitignore,
+      ".index/\nMEMORY.md\nprojects/*/GOAL.md\ninbox/queue.jsonl\ninbox/*.tmp\ninbox/.dream.lock\n.env\n.env.*\n",
+      "utf8"
+    );
   }
   const userMd = path.join(home, "USER.md");
   if (!fs.existsSync(userMd)) {
@@ -413,23 +433,31 @@ function inferProject(relPath: string): string {
   return "global";
 }
 
-export function getProjectVisibility(home: string, project: string): Visibility {
-  const prof = parseProjectProfile(home, project);
-  return prof?.visibility || "public";
+export function getProjectVisibility(home: string, project: string, cache?: Map<string, Visibility>): Visibility {
+  const slug = slugify(project);
+  if (cache && cache.has(slug)) return cache.get(slug)!;
+  const prof = parseProjectProfile(home, slug);
+  const vis: Visibility = prof?.visibility || "public";
+  if (cache) cache.set(slug, vis);
+  return vis;
 }
 
-export function isSkillEffectivelyPrivate(home: string, card: Pick<Card, "visibility" | "project" | "cardType" | "appliesTo">): boolean {
+export function isSkillEffectivelyPrivate(
+  home: string,
+  card: Pick<Card, "visibility" | "project" | "cardType" | "appliesTo">,
+  cache?: Map<string, Visibility>
+): boolean {
   if (card.visibility !== "public") return true;
-  if (card.project !== "skills" && card.project !== "global" && getProjectVisibility(home, card.project) !== "public") {
+  if (card.project !== "skills" && card.project !== "global" && getProjectVisibility(home, card.project, cache) !== "public") {
     return true;
   }
   if (card.cardType === "skill" && card.appliesTo.length > 0 && !card.appliesTo.includes("*")) {
-    return card.appliesTo.every((p) => getProjectVisibility(home, p) !== "public");
+    return card.appliesTo.every((p) => getProjectVisibility(home, p, cache) !== "public");
   }
   return false;
 }
 
-export function parseCardMd(fullPath: string, home: string): Card | null {
+export function parseCardMd(fullPath: string, home: string, projVisCache?: Map<string, Visibility>): Card | null {
   let raw: string;
   try {
     raw = fs.readFileSync(fullPath, "utf8");
@@ -437,10 +465,11 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
     return null;
   }
   const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
+  const isProfileFile = path.basename(fullPath) === "PROJECT.md";
   let id = "";
   let title = "";
   let project = inferProject(relPath);
-  let cardType = path.basename(fullPath) === "PROJECT.md" ? "profile" : "note";
+  let cardType = isProfileFile ? "profile" : "note";
   let status: CardStatus = "active";
   let visibility: Visibility | null = null;
   let tags: string[] = [];
@@ -483,11 +512,11 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
         else if (k === "version" && v) version = parseScalarVal(v);
         else if (k === "last_verified" && v) lastVerified = parseScalarVal(v);
         else if (k === "author" && v) author = parseScalarVal(v);
-        else if (k === "purpose" && !title && cardType === "profile") title = `${project} — ${parseScalarVal(v)}`;
-        else if (k === "stack" && cardType === "profile") tags.push(...parseListVal(v));
-        else if (k === "tools" && cardType === "profile") tags.push(...parseListVal(v));
+        else if (k === "purpose" && !title && isProfileFile) title = `${project} — ${parseScalarVal(v)}`;
+        else if (k === "stack" && isProfileFile) tags.push(...parseListVal(v));
+        else if (k === "tools" && isProfileFile) tags.push(...parseListVal(v));
       }
-      if (cardType === "profile") {
+      if (isProfileFile) {
         body = `${fm}\n\n${body}`;
       }
     }
@@ -496,19 +525,19 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
   const projSlug = slugify(project);
   if (!visibility) {
     // Inherit private visibility from project's PROJECT.md when not explicitly set on the card
-    visibility = cardType === "profile" ? "public" : getProjectVisibility(home, projSlug);
-  } else if (cardType !== "profile" && projSlug !== "skills" && projSlug !== "global") {
-    // Project-level privacy always dominates card-level visibility (fail-closed)
-    if (getProjectVisibility(home, projSlug) !== "public") {
+    visibility = isProfileFile ? "public" : getProjectVisibility(home, projSlug, projVisCache);
+  } else if (!isProfileFile && projSlug !== "skills" && projSlug !== "global") {
+    // Project-level privacy always dominates ANY non-PROJECT.md card (even if someone wrote type: profile!)
+    if (getProjectVisibility(home, projSlug, projVisCache) !== "public") {
       visibility = "private";
     }
   }
-  if (cardType === "skill" && isSkillEffectivelyPrivate(home, { visibility, project: projSlug, cardType, appliesTo })) {
+  if (cardType === "skill" && isSkillEffectivelyPrivate(home, { visibility, project: projSlug, cardType, appliesTo }, projVisCache)) {
     visibility = "private";
   }
 
-  if (!title) title = cardType === "profile" ? `${projSlug} Project Profile` : path.basename(fullPath, ".md");
-  if (!id) id = cardType === "profile" ? `${projSlug}_profile` : `${projSlug}_${hashId(relPath)}`;
+  if (!title) title = isProfileFile ? `${projSlug} Project Profile` : path.basename(fullPath, ".md");
+  if (!id) id = isProfileFile ? `${projSlug}_profile` : `${projSlug}_${hashId(relPath)}`;
 
   return {
     id,
@@ -536,6 +565,55 @@ export function parseCardMd(fullPath: string, home: string): Card | null {
 // Pinned Structured Project Profile (`projects/<slug>/PROJECT.md`)
 // ============================================================
 
+const KNOWN_PROFILE_FM_KEYS = new Set([
+  "id",
+  "project",
+  "type",
+  "status",
+  "visibility",
+  "purpose",
+  "milestone",
+  "repo_name",
+  "repo_remote",
+  "repo_path",
+  "stack",
+  "tools",
+  "entry_points",
+  "build_cmd",
+  "test_cmd",
+  "constraints",
+  "skills",
+  "next_step",
+  "last_verified",
+  "last_commit",
+  "updated",
+]);
+
+const GENERATED_HEADER_PREFIXES = [
+  "- **Purpose:**",
+  "- **Status / Milestone:**",
+  "- **Repo Folder:**",
+  "- **Stack:**",
+  "- **Canonical Tools:**",
+  "- **Entry Points:**",
+  "- **Build / Test:**",
+  "- **Next Step:**",
+  "- **Last Verified:**",
+];
+
+function extractH2Headings(markdown: string): Set<string> {
+  const headings = new Set<string>();
+  let inFence = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    const t = line.trim();
+    if (t.startsWith("```")) inFence = !inFence;
+    if (!inFence && t.startsWith("## ")) {
+      headings.add(t.slice(3).trim().toLowerCase());
+    }
+  }
+  return headings;
+}
+
 export function formatProjectProfileMd(p: ProjectProfile): string {
   const lines = [
     "---",
@@ -562,7 +640,12 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
     `next_step: ${encodeJsonScalar(p.nextStep)}`,
     `last_verified: ${p.lastVerified}`,
     `last_commit: ${encodeJsonScalar(p.lastCommit)}`,
-    `updated: ${nowSecs()}`,
+    `updated: ${nowSecs()}`
+  );
+  for (const fmLine of p.extraFrontmatter || []) {
+    if (fmLine.trim()) lines.push(fmLine);
+  }
+  lines.push(
     "---",
     "",
     `# ${p.project}`,
@@ -578,6 +661,11 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
     `- **Last Verified:** ${p.lastVerified || "(never)"}${p.lastCommit ? ` (git: \`${p.lastCommit}\`)` : ""}`
   );
 
+  const headerExtra = (p.extraHeaderLines || []).join("\n").trim();
+  if (headerExtra) {
+    lines.push("", headerExtra);
+  }
+
   if (p.constraints.length > 0) {
     lines.push("", "## Hard Constraints");
     for (const c of p.constraints) lines.push(`- ${c}`);
@@ -587,13 +675,21 @@ export function formatProjectProfileMd(p: ProjectProfile): string {
     lines.push("", "## Referenced Skills", `- ${p.skills.map((s) => `[[${s}]]`).join(", ")}`);
   }
 
-  if (p.notes.trim()) {
-    lines.push("", "## Notes", p.notes.trim());
+  const notesTrimmed = p.notes.trim();
+  if (notesTrimmed) {
+    lines.push("", "## Notes", notesTrimmed);
   }
 
+  const noteHeadings = extractH2Headings(notesTrimmed);
+  const emittedSections = new Set<string>();
   for (const sec of p.extraSections || []) {
     const trimmed = sec.trim();
-    if (trimmed) lines.push("", trimmed);
+    if (!trimmed) continue;
+    const firstLine = trimmed.split(/\r?\n/)[0].trim();
+    const secKey = firstLine.startsWith("## ") ? firstLine.slice(3).trim().toLowerCase() : trimmed;
+    if (noteHeadings.has(secKey) || emittedSections.has(trimmed)) continue;
+    emittedSections.add(trimmed);
+    lines.push("", trimmed);
   }
 
   return lines.join("\n") + "\n";
@@ -629,6 +725,8 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     lastCommit: "",
     skills: [],
     notes: "",
+    extraFrontmatter: [],
+    extraHeaderLines: [],
     extraSections: [],
   };
 
@@ -666,6 +764,9 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
         else if (k === "next_step") prof.nextStep = parseScalarVal(v);
         else if (k === "last_verified") prof.lastVerified = parseScalarVal(v);
         else if (k === "last_commit") prof.lastCommit = parseScalarVal(v);
+        else if (!KNOWN_PROFILE_FM_KEYS.has(k)) {
+          prof.extraFrontmatter.push(line);
+        }
       }
     }
   }
@@ -678,19 +779,24 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     }
   }
 
-  // Parse body sections, preserving any unknown hand-written ## sections verbatim
+  // Parse body sections, preserving custom header lines above the first ## and any unknown ## sections verbatim
   const KNOWN_SECTIONS = new Set(["hard constraints", "referenced skills", "notes"]);
   let section = "";
   let inFence = false;
   let currentExtra: string[] | null = null;
   const noteLines: string[] = [];
   const legacyConstraints: string[] = [];
+  const extraHeaderLines: string[] = [];
   const extraSections: string[] = [];
+  const seenExtra = new Set<string>();
 
   const flushExtra = () => {
     if (currentExtra) {
       const text = currentExtra.join("\n").trim();
-      if (text) extraSections.push(text);
+      if (text && !seenExtra.has(text)) {
+        seenExtra.add(text);
+        extraSections.push(text);
+      }
       currentExtra = null;
     }
   };
@@ -711,6 +817,15 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     }
     if (currentExtra) {
       currentExtra.push(line);
+    } else if (!section) {
+      // Capture any hand-written content above the first ## that isn't our auto-generated title/bullets
+      const isGenTitle = trimmed === `# ${slug}` || trimmed === `# ${prof.project}`;
+      const isGenBullet = GENERATED_HEADER_PREFIXES.some((p) => trimmed.startsWith(p));
+      if (!isGenTitle && !isGenBullet) {
+        if (trimmed || extraHeaderLines.length > 0) {
+          extraHeaderLines.push(line);
+        }
+      }
     } else if (section === "hard constraints" && trimmed.startsWith("- ")) {
       legacyConstraints.push(trimmed.slice(2).trim());
     } else if (section === "notes") {
@@ -723,6 +838,7 @@ export function parseProjectProfile(home: string, project: string): ProjectProfi
     prof.constraints = legacyConstraints;
   }
   prof.notes = noteLines.join("\n").trim();
+  prof.extraHeaderLines = extraHeaderLines.join("\n").trim() ? extraHeaderLines.join("\n").trim().split("\n") : [];
   prof.extraSections = extraSections;
   return prof;
 }
@@ -745,6 +861,7 @@ export function upsertProjectProfile(
       patch.notes,
       ...(patch.constraints || []),
       ...(patch.extraSections || []),
+      ...(patch.extraHeaderLines || []),
     ],
     patch.allowSecrets
   );
@@ -770,6 +887,8 @@ export function upsertProjectProfile(
     lastCommit: "",
     skills: [],
     notes: "",
+    extraFrontmatter: [],
+    extraHeaderLines: [],
     extraSections: [],
   };
 
@@ -781,6 +900,19 @@ export function upsertProjectProfile(
     if (patch.repoRemote === undefined) {
       const detectedRemote = getGitRemoteUrl(patch.repoPath);
       if (detectedRemote) repoRemote = detectedRemote;
+    }
+  }
+
+  // If patch.notes contains ## headings, strip matching headings from existing.extraSections to prevent duplication
+  let mergedExtraSections = patch.extraSections !== undefined ? patch.extraSections : [...existing.extraSections];
+  if (patch.notes !== undefined) {
+    const newNoteHeadings = extractH2Headings(patch.notes);
+    if (newNoteHeadings.size > 0) {
+      mergedExtraSections = mergedExtraSections.filter((sec) => {
+        const firstLine = sec.trim().split(/\r?\n/)[0].trim();
+        if (!firstLine.startsWith("## ")) return true;
+        return !newNoteHeadings.has(firstLine.slice(3).trim().toLowerCase());
+      });
     }
   }
 
@@ -805,7 +937,9 @@ export function upsertProjectProfile(
     lastCommit: patch.lastCommit !== undefined ? patch.lastCommit : existing.lastCommit,
     skills: patch.skills !== undefined ? patch.skills : [...existing.skills],
     notes: patch.notes !== undefined ? patch.notes : existing.notes,
-    extraSections: patch.extraSections !== undefined ? patch.extraSections : [...existing.extraSections],
+    extraFrontmatter: patch.extraFrontmatter !== undefined ? patch.extraFrontmatter : [...existing.extraFrontmatter],
+    extraHeaderLines: patch.extraHeaderLines !== undefined ? patch.extraHeaderLines : [...existing.extraHeaderLines],
+    extraSections: mergedExtraSections,
   };
 
   if (patch.addSkill && !merged.skills.some((s) => s.toLowerCase() === patch.addSkill!.toLowerCase())) {
@@ -873,26 +1007,27 @@ export function resolveProjectFromCwd(home: string, cwd: string): string | null 
     return false;
   };
 
-  // 3. Portable `repo_name` match in PROJECT.md (only when unambiguous and conflict-free!)
+  // 3. Portable `repo_name` match in PROJECT.md (ONLY for public profiles, unambiguous and conflict-free!)
+  // Private profiles NEVER auto-resolve by folder basename alone (require local_paths.json or matching Git remote).
   const cwdLeaf = path.basename(normCwd);
   const nameMatches = profiles.filter(
-    (prof) => prof.repoName && prof.repoName.toLowerCase() === cwdLeaf && !conflictsWithCwd(prof)
+    (prof) =>
+      prof.visibility === "public" &&
+      prof.repoName &&
+      prof.repoName.toLowerCase() === cwdLeaf &&
+      !conflictsWithCwd(prof)
   );
   if (nameMatches.length === 1) {
-    const cand = nameMatches[0];
-    // Never guess a private profile by basename alone when the profile has a known remote that cwd lacks
-    if (!(cand.visibility !== "public" && cand.repoRemote && !cwdRemote)) {
-      return cand.project;
-    }
+    return nameMatches[0].project;
   }
   if (nameMatches.length > 1) return null; // Ambiguous folder name — refuse to guess
 
-  // 4. Fallback: folder slug matches an existing project branch (only if conflict-free)
+  // 4. Fallback: folder slug matches an existing PUBLIC project branch (only if conflict-free)
   const leafSlug = slugify(cwdLeaf);
   if (fs.existsSync(path.join(home, "projects", leafSlug))) {
     const prof = profiles.find((p) => p.project === leafSlug);
     if (!prof) return leafSlug;
-    if (!conflictsWithCwd(prof) && !(prof.visibility !== "public" && prof.repoRemote && !cwdRemote)) {
+    if (prof.visibility === "public" && !conflictsWithCwd(prof)) {
       return leafSlug;
     }
   }
@@ -1290,12 +1425,27 @@ export function scanRepo(
       const mergedStack = detectedStack.length ? [...new Set([...detectedStack, ...curatedStack])] : existing.stack;
       const curatedTools = existing.tools.filter((t) => !DETECTABLE_TOOLS.has(t.toLowerCase()));
       const mergedTools = [...new Set([...detectedTools, ...curatedTools])];
+      const DETECTABLE_ENTRIES = new Set([
+        "src/cli.ts",
+        "src/index.ts",
+        "src/main.ts",
+        "src/App.tsx",
+        "src/main.rs",
+        "main.py",
+        "app.py",
+        "index.html",
+      ]);
+      const curatedEntries = existing.entryPoints.filter((e) => !DETECTABLE_ENTRIES.has(e));
+      const mergedEntries =
+        entryPoints.length || curatedEntries.length
+          ? [...new Set([...entryPoints, ...curatedEntries])]
+          : existing.entryPoints;
       upsertProjectProfile(home, project, {
         repoPath: absRepo,
         repoRemote: gitRemote || existing.repoRemote,
         stack: mergedStack,
         tools: mergedTools,
-        entryPoints: entryPoints.length ? entryPoints : existing.entryPoints,
+        entryPoints: mergedEntries,
         // Preserve custom user-configured build/test commands during --apply
         buildCmd: isCustomBuild ? existing.buildCmd : buildCmd || existing.buildCmd,
         testCmd: isCustomTest ? existing.testCmd : testCmd || existing.testCmd,
@@ -1332,6 +1482,23 @@ export function scanRepo(
 // Card CRUD, Inbox, Dreams & Token-Budgeted Identity-First Wake
 // ============================================================
 
+function withReadonlyIndex<T>(home: string, fn: (db: Database) => T): T | null {
+  const dbPath = path.join(home, ".index", "memtree.sqlite3");
+  if (!fs.existsSync(dbPath)) return null;
+  let db: Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 3000;");
+    return fn(db);
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
 export function listMarkdownFiles(home: string): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
@@ -1349,9 +1516,67 @@ export function listMarkdownFiles(home: string): string[] {
   return out;
 }
 
-export function findCardFileById(home: string, targetId: string): { file: string; card: Card } | null {
+export function findCardFileById(
+  home: string,
+  targetId: string,
+  hintProject?: string
+): { file: string; card: Card } | null {
+  const visCache = new Map<string, Visibility>();
+
+  // 1. O(1) lookup via local SQLite index if available
+  const dbRel = withReadonlyIndex(home, (db) => {
+    const row = db.query("SELECT rel_path FROM cards WHERE id = ? LIMIT 1").get(targetId) as {
+      rel_path: string;
+    } | null;
+    return row?.rel_path || null;
+  });
+  if (dbRel) {
+    const full = path.join(home, dbRel);
+    if (fs.existsSync(full)) {
+      const card = parseCardMd(full, home, visCache);
+      if (card && card.id === targetId) return { file: full, card };
+    }
+  }
+
+  // 2. Narrowed scan in hinted or ID-prefixed project directory first
+  const candidateDirs: string[] = [];
+  if (hintProject) candidateDirs.push(path.join(home, "projects", slugify(hintProject)));
+  const lastUnderscore = targetId.lastIndexOf("_");
+  if (lastUnderscore > 0) {
+    const prefix = targetId.slice(0, lastUnderscore);
+    if (prefix === "skills") candidateDirs.push(path.join(home, "skills"));
+    else candidateDirs.push(path.join(home, "projects", prefix));
+  }
+  const suffix6 = lastUnderscore > 0 ? targetId.slice(-6) : "";
+
+  const scannedFiles = new Set<string>();
+  for (const dir of [...new Set(candidateDirs)]) {
+    if (!fs.existsSync(dir)) continue;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    // Check filename suffix match first (O(1) file read!)
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name === "GOAL.md") continue;
+      if (suffix6 && ent.name.endsWith(`-${suffix6}.md`)) {
+        const full = path.join(dir, ent.name);
+        scannedFiles.add(full);
+        const card = parseCardMd(full, home, visCache);
+        if (card && card.id === targetId) return { file: full, card };
+      }
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name === "GOAL.md") continue;
+      const full = path.join(dir, ent.name);
+      if (scannedFiles.has(full)) continue;
+      scannedFiles.add(full);
+      const card = parseCardMd(full, home, visCache);
+      if (card && card.id === targetId) return { file: full, card };
+    }
+  }
+
+  // 3. Fallback full scan
   for (const file of listMarkdownFiles(home)) {
-    const card = parseCardMd(file, home);
+    if (scannedFiles.has(file)) continue;
+    const card = parseCardMd(file, home, visCache);
     if (card && card.id === targetId) {
       return { file, card };
     }
@@ -1359,73 +1584,145 @@ export function findCardFileById(home: string, targetId: string): { file: string
   return null;
 }
 
-export function refreshProjectGoal(home: string, project: string): void {
-  const proj = slugify(project);
-  if (proj === "skills" || proj === "global") return;
-  const projDir = path.join(home, "projects", proj);
-  if (!fs.existsSync(projDir)) return;
-  const cards: Card[] = [];
-  for (const ent of fs.readdirSync(projDir, { withFileTypes: true })) {
-    if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name === "PROJECT.md" || ent.name === "GOAL.md") continue;
-    const c = parseCardMd(path.join(projDir, ent.name), home);
-    if (c && c.status === "active") cards.push(c);
-  }
-  cards.sort((a, b) => b.updated - a.updated);
-  let goal = `# ${proj} — Recent Activity\n\nActive cards: ${cards.length}\n\n## Recent Highlights\n`;
-  for (const c of cards.slice(0, 8)) {
-    goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;
-  }
-  fs.writeFileSync(path.join(projDir, "GOAL.md"), goal, "utf8");
-}
+function getFastProjectCardCounts(home: string): Map<string, number> {
+  // Prefer SQLite index (O(1) grouped count across thousands of cards)
+  const dbCounts = withReadonlyIndex(home, (db) => {
+    const rows = db
+      .query(
+        `SELECT project, COUNT(*) AS n
+         FROM cards
+         WHERE status = 'active' AND card_type != 'profile'
+         GROUP BY project`
+      )
+      .all() as Array<{ project: string; n: number }>;
+    const map = new Map<string, number>();
+    for (const r of rows) map.set(r.project, r.n);
+    return map;
+  });
 
-export function refreshTrunkMemory(home: string): number {
-  const byProjCount = new Map<string, number>();
-  for (const file of listMarkdownFiles(home)) {
-    if (path.basename(file) === "PROJECT.md") continue;
-    const c = parseCardMd(file, home);
-    if (c && c.status === "active" && c.project !== "skills" && c.project !== "global") {
-      byProjCount.set(c.project, (byProjCount.get(c.project) || 0) + 1);
+  const projRoot = path.join(home, "projects");
+  const counts = new Map<string, number>();
+  if (fs.existsSync(projRoot)) {
+    for (const ent of fs.readdirSync(projRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const proj = ent.name;
+      if (dbCounts && dbCounts.has(proj)) {
+        counts.set(proj, dbCounts.get(proj)!);
+      } else {
+        // Fast filename count (zero file reads!)
+        let n = 0;
+        try {
+          for (const f of fs.readdirSync(path.join(projRoot, proj), { withFileTypes: true })) {
+            if (f.isFile() && f.name.endsWith(".md") && f.name !== "PROJECT.md" && f.name !== "GOAL.md") n++;
+          }
+        } catch {}
+        counts.set(proj, n);
+      }
     }
   }
+  return counts;
+}
 
+export function buildTrunkMarkdown(home: string, precomputedCounts?: Map<string, number>): { markdown: string; projectsCount: number } {
+  const counts = precomputedCounts ? new Map(precomputedCounts) : getFastProjectCardCounts(home);
   const profiles = new Map<string, ProjectProfile>();
   for (const p of listAllProfiles(home)) {
     profiles.set(p.project, p);
-    if (!byProjCount.has(p.project)) byProjCount.set(p.project, 0);
+    if (!counts.has(p.project)) counts.set(p.project, 0);
   }
 
-  const sortedProjects = [...byProjCount.keys()].sort();
+  const sortedProjects = [...counts.keys()].filter((p) => p !== "skills" && p !== "global").sort();
   let trunk =
     "# MemTree Index (Trunk)\n\n| Project Branch | Status | Purpose | Active Cards |\n| --- | --- | --- | ---: |\n";
   for (const proj of sortedProjects) {
-    if (proj === "skills" || proj === "global") continue;
     const prof = profiles.get(proj);
     const status = prof?.status || "active";
     // Private projects are strictly excluded from the shared Trunk index!
     if (prof?.visibility !== "private") {
       const purpose = prof?.purpose ? escapeMdCell(prof.purpose.slice(0, 72)) : "_(add via `memtree profile`)_";
-      trunk += `| \`${proj}\` | ${status} | ${purpose} | ${byProjCount.get(proj) || 0} |\n`;
+      trunk += `| \`${proj}\` | ${status} | ${purpose} | ${counts.get(proj) || 0} |\n`;
     }
   }
-  fs.writeFileSync(path.join(home, "MEMORY.md"), trunk, "utf8");
-  return sortedProjects.filter((p) => p !== "skills" && p !== "global").length;
+  return { markdown: trunk, projectsCount: sortedProjects.length };
 }
 
-export function markCardStatus(home: string, targetId: string, newStatus: CardStatus): Card | null {
-  validateCardStatus(newStatus);
-  for (const file of listMarkdownFiles(home)) {
-    if (path.basename(file) === "PROJECT.md") continue;
-    const card = parseCardMd(file, home);
-    if (card && card.id === targetId) {
-      card.status = newStatus;
-      card.updated = nowSecs();
-      fs.writeFileSync(file, formatCardMd(card), "utf8");
-      refreshProjectGoal(home, card.project);
-      refreshTrunkMemory(home);
-      return card;
+export function refreshProjectGoal(home: string, project: string, precomputedCards?: Card[]): void {
+  const proj = slugify(project);
+  if (proj === "skills" || proj === "global") return;
+  const projDir = path.join(home, "projects", proj);
+  if (!fs.existsSync(projDir)) return;
+
+  let activeCount = 0;
+  let topCards: Array<{ id: string; title: string; cardType: string }> = [];
+
+  if (precomputedCards) {
+    const sorted = [...precomputedCards].sort((a, b) => b.updated - a.updated);
+    activeCount = sorted.length;
+    topCards = sorted.slice(0, 8).map((c) => ({ id: c.id, title: c.title, cardType: c.cardType }));
+  } else {
+    const fromDb = withReadonlyIndex(home, (db) => {
+      const cnt = (
+        db
+          .query(
+            "SELECT COUNT(*) AS n FROM cards WHERE project = ? AND status = 'active' AND card_type != 'profile'"
+          )
+          .get(proj) as any
+      )?.n;
+      const rows = db
+        .query(
+          `SELECT id, title, card_type
+           FROM cards
+           WHERE project = ? AND status = 'active' AND card_type != 'profile'
+           ORDER BY updated DESC
+           LIMIT 8`
+        )
+        .all(proj) as Array<{ id: string; title: string; card_type: string }>;
+      return { cnt: Number(cnt || 0), rows };
+    });
+
+    if (fromDb && fromDb.cnt > 0) {
+      activeCount = fromDb.cnt;
+      topCards = fromDb.rows.map((r) => ({ id: r.id, title: r.title, cardType: r.card_type }));
+    } else {
+      const visCache = new Map<string, Visibility>();
+      const cards: Card[] = [];
+      for (const ent of fs.readdirSync(projDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name === "PROJECT.md" || ent.name === "GOAL.md") continue;
+        const c = parseCardMd(path.join(projDir, ent.name), home, visCache);
+        if (c && c.status === "active") cards.push(c);
+      }
+      cards.sort((a, b) => b.updated - a.updated);
+      activeCount = cards.length;
+      topCards = cards.slice(0, 8).map((c) => ({ id: c.id, title: c.title, cardType: c.cardType }));
     }
   }
-  return null;
+
+  let goal = `# ${proj} — Recent Activity\n\nActive cards: ${activeCount}\n\n## Recent Highlights\n`;
+  for (const c of topCards) {
+    goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;
+  }
+  fs.writeFileSync(path.join(projDir, "GOAL.md"), goal, "utf8");
+}
+
+export function refreshTrunkMemory(home: string, precomputedCounts?: Map<string, number>): number {
+  const { markdown, projectsCount } = buildTrunkMarkdown(home, precomputedCounts);
+  fs.writeFileSync(path.join(home, "MEMORY.md"), markdown, "utf8");
+  return projectsCount;
+}
+
+export function markCardStatus(
+  home: string,
+  targetId: string,
+  newStatus: CardStatus,
+  hintProject?: string
+): Card | null {
+  validateCardStatus(newStatus);
+  const found = findCardFileById(home, targetId, hintProject);
+  if (!found || path.basename(found.file) === "PROJECT.md") return null;
+  found.card.status = newStatus;
+  found.card.updated = nowSecs();
+  fs.writeFileSync(found.file, formatCardMd(found.card), "utf8");
+  return found.card;
 }
 
 export function addCard(
@@ -1452,7 +1749,10 @@ export function addCard(
   assertNoSecrets([opts.title, opts.body, opts.triggerWhen, ...(opts.tags || [])], opts.allowSecrets);
 
   const projSlug = slugify(opts.project);
-  const cardType = opts.cardType || "note";
+  const cardType = (opts.cardType || "note").trim() || "note";
+  if (cardType === "profile") {
+    throw new Error('Cannot save a regular card with type="profile"; use profile / memtree_profile to manage PROJECT.md.');
+  }
   const dir = cardType === "skill" ? path.join(home, "skills") : path.join(home, "projects", projSlug);
   fs.mkdirSync(dir, { recursive: true });
 
@@ -1461,8 +1761,9 @@ export function addCard(
   const lastVerified = opts.lastVerified || (cardType === "skill" ? todayIso() : null);
   const author = opts.author !== undefined ? opts.author : process.env.MEMTREE_AUTHOR?.trim() || null;
 
-  let visibility: Visibility = opts.visibility || getProjectVisibility(home, projSlug);
-  if (cardType !== "skill" && projSlug !== "skills" && projSlug !== "global" && getProjectVisibility(home, projSlug) !== "public") {
+  const projVis = getProjectVisibility(home, projSlug);
+  let visibility: Visibility = opts.visibility || projVis;
+  if (cardType !== "skill" && projSlug !== "skills" && projSlug !== "global" && projVis !== "public") {
     visibility = "private";
   }
   if (cardType === "skill" && isSkillEffectivelyPrivate(home, { visibility, project: projSlug, cardType, appliesTo })) {
@@ -1511,10 +1812,8 @@ export function addCard(
   }
 
   if (card.supersedes) {
-    markCardStatus(home, card.supersedes, "superseded");
+    markCardStatus(home, card.supersedes, "superseded", projSlug);
   }
-  refreshProjectGoal(home, projSlug);
-  refreshTrunkMemory(home);
   return card;
 }
 
@@ -1540,6 +1839,9 @@ export function editCard(
   initVault(home);
   if (patch.visibility !== undefined) validateVisibility(patch.visibility);
   if (patch.status !== undefined) validateCardStatus(patch.status);
+  if (patch.cardType === "profile") {
+    throw new Error('Cannot change a regular card to type="profile"; use profile / memtree_profile to manage PROJECT.md.');
+  }
   assertNoSecrets([patch.title, patch.body, patch.triggerWhen, ...(patch.tags || [])], patch.allowSecrets);
 
   const found = findCardFileById(home, targetId);
@@ -1550,12 +1852,18 @@ export function editCard(
 
   const existing = found.card;
   const body = patch.body !== undefined ? patch.body : existing.body;
+  const nextType = patch.cardType !== undefined ? patch.cardType : existing.cardType;
+  let nextVis = patch.visibility !== undefined ? patch.visibility : existing.visibility;
+  if (existing.project !== "skills" && existing.project !== "global" && getProjectVisibility(home, existing.project) !== "public") {
+    nextVis = "private";
+  }
+
   const updatedCard: Card = {
     ...existing,
     title: patch.title !== undefined ? patch.title : existing.title,
-    cardType: patch.cardType !== undefined ? patch.cardType : existing.cardType,
+    cardType: nextType,
     status: patch.status !== undefined ? patch.status : existing.status,
-    visibility: patch.visibility !== undefined ? patch.visibility : existing.visibility,
+    visibility: nextVis,
     body,
     tags: patch.tags !== undefined ? patch.tags : existing.tags,
     links: extractWikilinks(body),
@@ -1572,8 +1880,6 @@ export function editCard(
   };
 
   fs.writeFileSync(found.file, formatCardMd(updatedCard), "utf8");
-  refreshProjectGoal(home, updatedCard.project);
-  refreshTrunkMemory(home);
   return updatedCard;
 }
 
@@ -1585,8 +1891,6 @@ export function deleteCard(home: string, targetId: string): { id: string; relPat
     throw new Error(`Refusing to delete PROJECT.md profile (${targetId}); archive it with status="archived" instead.`);
   }
   fs.unlinkSync(found.file);
-  refreshProjectGoal(home, found.card.project);
-  refreshTrunkMemory(home);
   return { id: found.card.id, relPath: found.card.relPath, project: found.card.project };
 }
 
@@ -1608,95 +1912,248 @@ export function appendInbox(
   fs.appendFileSync(qPath, JSON.stringify(entry) + "\n", "utf8");
 }
 
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+function acquireDreamLock(home: string, maxWaitMs = 15_000): () => void {
+  const lockPath = path.join(home, "inbox", ".dream.lock");
+  const staleAfterMs = 10 * 60 * 1000;
+  const deadline = Date.now() + maxWaitMs;
+  const payload = JSON.stringify({ pid: process.pid, ts: Date.now() });
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, payload, null, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+      };
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") throw err;
+      // Check if existing lock is stale (dead PID or expired timestamp)
+      let stale = false;
+      try {
+        const raw = fs.readFileSync(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as { pid?: number; ts?: number };
+        const age = Date.now() - (parsed.ts || 0);
+        if (age > staleAfterMs || (parsed.pid && !isPidAlive(parsed.pid))) {
+          stale = true;
+        }
+      } catch {
+        // Unreadable or empty lock older than 5s is stale
+        try {
+          if (Date.now() - fs.statSync(lockPath).mtimeMs > 5000) stale = true;
+        } catch {
+          continue;
+        }
+      }
+      if (stale) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("Timed out waiting for concurrent memtree dream lock (inbox/.dream.lock).");
+      }
+      sleepMs(25);
+    }
+  }
+}
+
 export function runDream(
   home: string,
   opts: { scanRepos?: boolean } = {}
 ): { digested: number; projectsRefreshed: number; driftAlerts: Array<{ project: string; drift: string[] }> } {
   initVault(home);
-  let digested = 0;
-  const inboxDir = path.join(home, "inbox");
-  const qPath = path.join(inboxDir, "queue.jsonl");
+  const releaseLock = acquireDreamLock(home);
+  try {
+    let digested = 0;
+    const inboxDir = path.join(home, "inbox");
+    const qPath = path.join(inboxDir, "queue.jsonl");
+    const newlyDigestedByProj = new Map<string, Card[]>();
 
-  // Atomically rename queue.jsonl before reading so concurrent inbox appends are never lost
-  const processingFiles: string[] = [];
-  if (fs.existsSync(inboxDir)) {
-    for (const ent of fs.readdirSync(inboxDir, { withFileTypes: true })) {
-      if (ent.isFile() && ent.name.startsWith("processing-") && ent.name.endsWith(".jsonl.tmp")) {
-        processingFiles.push(path.join(inboxDir, ent.name));
+    // Under exclusive dream lock: pick up any leftover crash-recovery .tmp files + atomically rename queue.jsonl
+    const processingFiles: string[] = [];
+    if (fs.existsSync(inboxDir)) {
+      for (const ent of fs.readdirSync(inboxDir, { withFileTypes: true })) {
+        if (ent.isFile() && ent.name.startsWith("processing-") && ent.name.endsWith(".jsonl.tmp")) {
+          processingFiles.push(path.join(inboxDir, ent.name));
+        }
       }
     }
-  }
-  if (fs.existsSync(qPath)) {
-    try {
-      const stat = fs.statSync(qPath);
-      if (stat.size > 0) {
-        const tmpPath = path.join(inboxDir, `processing-${Date.now()}-${randomHexId(4)}.jsonl.tmp`);
-        fs.renameSync(qPath, tmpPath);
-        processingFiles.push(tmpPath);
-      }
-    } catch (err: any) {
-      if (err?.code !== "ENOENT") throw err;
-    }
-  }
-
-  const seen = new Set<string>();
-  for (const procFile of processingFiles) {
-    if (!fs.existsSync(procFile)) continue;
-    const lines = fs.readFileSync(procFile, "utf8").split(/\r?\n/);
-    for (const line of lines) {
-      if (!line.trim()) continue;
+    if (fs.existsSync(qPath)) {
       try {
-        const entry = JSON.parse(line) as InboxEntry;
-        const norm = (entry.text || "").trim();
-        if (norm.length < 8) continue;
-        const sig = hashId(`${entry.project}|${norm}`);
-        if (seen.has(sig)) continue;
-        seen.add(sig);
-        const title = norm.split(/\r?\n/)[0].slice(0, 64) || "Captured note";
-        addCard(home, {
-          project: entry.project,
-          title,
-          cardType: "note",
-          body: norm,
-          tags: ["inbox"],
-          author: entry.author || "inbox",
-          allowSecrets: true, // Already checked on appendInbox; never drop queued notes during dream
-        });
-        digested++;
-      } catch {}
+        const stat = fs.statSync(qPath);
+        if (stat.size > 0) {
+          const tmpPath = path.join(inboxDir, `processing-${Date.now()}-${randomHexId(4)}.jsonl.tmp`);
+          fs.renameSync(qPath, tmpPath);
+          processingFiles.push(tmpPath);
+        }
+      } catch (err: any) {
+        if (err?.code !== "ENOENT") throw err;
+      }
     }
-    fs.rmSync(procFile, { force: true });
-  }
 
-  const profiles = listAllProfiles(home);
-  const driftAlerts: Array<{ project: string; drift: string[] }> = [];
-  if (opts.scanRepos) {
-    for (const prof of profiles) {
-      const localPath = getLocalRepoPath(home, prof.project);
-      if (localPath && fs.existsSync(localPath)) {
+    const seen = new Set<string>();
+    for (const procFile of processingFiles) {
+      if (!fs.existsSync(procFile)) continue;
+      const lines = fs.readFileSync(procFile, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
         try {
-          const rep = scanRepo(home, localPath, { project: prof.project });
-          if (rep.drift.length > 0) {
-            driftAlerts.push({ project: prof.project, drift: rep.drift });
-          }
+          const entry = JSON.parse(line) as InboxEntry;
+          const norm = (entry.text || "").trim();
+          if (norm.length < 8) continue;
+          const sig = hashId(`${entry.project}|${norm}`);
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+          const title = norm.split(/\r?\n/)[0].slice(0, 64) || "Captured note";
+          const saved = addCard(home, {
+            project: entry.project,
+            title,
+            cardType: "note",
+            body: norm,
+            tags: ["inbox"],
+            author: entry.author || "inbox",
+            allowSecrets: true, // Already checked on appendInbox; never drop queued notes during dream
+          });
+          const list = newlyDigestedByProj.get(saved.project) || [];
+          list.push(saved);
+          newlyDigestedByProj.set(saved.project, list);
+          digested++;
         } catch {}
       }
+      fs.rmSync(procFile, { force: true });
     }
-  }
 
-  const allProjects = new Set<string>();
-  for (const p of profiles) allProjects.add(p.project);
-  for (const file of listMarkdownFiles(home)) {
-    if (path.basename(file) === "PROJECT.md") continue;
-    const c = parseCardMd(file, home);
-    if (c && c.project !== "skills" && c.project !== "global") allProjects.add(c.project);
-  }
+    const profiles = listAllProfiles(home);
+    const driftAlerts: Array<{ project: string; drift: string[] }> = [];
+    if (opts.scanRepos) {
+      for (const prof of profiles) {
+        const localPath = getLocalRepoPath(home, prof.project);
+        if (localPath && fs.existsSync(localPath)) {
+          try {
+            const rep = scanRepo(home, localPath, { project: prof.project });
+            if (rep.drift.length > 0) {
+              driftAlerts.push({ project: prof.project, drift: rep.drift });
+            }
+          } catch {}
+        }
+      }
+    }
 
-  for (const proj of [...allProjects].sort()) {
-    refreshProjectGoal(home, proj);
+    // Fast project refresh: use SQLite if populated, else single-pass with cached project visibility
+    const hasPopulatedDb = Boolean(
+      withReadonlyIndex(home, (db) => {
+        const n = (db.query("SELECT COUNT(*) AS n FROM cards").get() as any)?.n || 0;
+        return n > 0;
+      })
+    );
+
+    const allProjects = new Set<string>();
+    for (const p of profiles) allProjects.add(p.project);
+    for (const p of newlyDigestedByProj.keys()) {
+      if (p !== "skills" && p !== "global") allProjects.add(p);
+    }
+    const projRoot = path.join(home, "projects");
+    if (fs.existsSync(projRoot)) {
+      for (const ent of fs.readdirSync(projRoot, { withFileTypes: true })) {
+        if (ent.isDirectory() && ent.name !== "skills" && ent.name !== "global") allProjects.add(ent.name);
+      }
+    }
+
+    if (hasPopulatedDb) {
+      // O(P) fast path: query top 8 per project from SQLite + fold newly digested cards without scanning thousands of files!
+      const counts = getFastProjectCardCounts(home);
+      for (const [proj, newCards] of newlyDigestedByProj.entries()) {
+        counts.set(proj, (counts.get(proj) || 0) + newCards.length);
+      }
+      for (const proj of [...allProjects].sort()) {
+        const projDir = path.join(home, "projects", proj);
+        if (!fs.existsSync(projDir)) continue;
+        const dbRows =
+          withReadonlyIndex(home, (db) => {
+            return db
+              .query(
+                `SELECT id, title, card_type, updated
+                 FROM cards
+                 WHERE project = ? AND status = 'active' AND card_type != 'profile'
+                 ORDER BY updated DESC
+                 LIMIT 8`
+              )
+              .all(proj) as Array<{ id: string; title: string; card_type: string; updated: number }>;
+          }) || [];
+        const combined = [
+          ...(newlyDigestedByProj.get(proj) || []).map((c) => ({
+            id: c.id,
+            title: c.title,
+            cardType: c.cardType,
+            updated: c.updated,
+          })),
+          ...dbRows.map((r) => ({ id: r.id, title: r.title, cardType: r.card_type, updated: r.updated })),
+        ];
+        const seenIds = new Set<string>();
+        const top = combined
+          .sort((a, b) => b.updated - a.updated)
+          .filter((x) => {
+            if (seenIds.has(x.id)) return false;
+            seenIds.add(x.id);
+            return true;
+          })
+          .slice(0, 8);
+        let goal = `# ${proj} — Recent Activity\n\nActive cards: ${counts.get(proj) || top.length}\n\n## Recent Highlights\n`;
+        for (const c of top) {
+          goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;
+        }
+        fs.writeFileSync(path.join(projDir, "GOAL.md"), goal, "utf8");
+      }
+      const projectsRefreshed = refreshTrunkMemory(home, counts);
+      return { digested, projectsRefreshed, driftAlerts };
+    }
+
+    // First-time vault without SQLite yet: single-pass scan with cached project visibilities
+    const visCache = new Map<string, Visibility>();
+    for (const p of profiles) visCache.set(p.project, p.visibility);
+    const byProj = new Map<string, Card[]>();
+    for (const proj of allProjects) byProj.set(proj, []);
+    for (const file of listMarkdownFiles(home)) {
+      if (path.basename(file) === "PROJECT.md") continue;
+      const c = parseCardMd(file, home, visCache);
+      if (c && c.status === "active" && c.project !== "skills" && c.project !== "global") {
+        const list = byProj.get(c.project) || [];
+        list.push(c);
+        byProj.set(c.project, list);
+      }
+    }
+
+    const counts = new Map<string, number>();
+    for (const [proj, cards] of byProj.entries()) {
+      counts.set(proj, cards.length);
+      refreshProjectGoal(home, proj, cards);
+    }
+    const projectsRefreshed = refreshTrunkMemory(home, counts);
+    return { digested, projectsRefreshed, driftAlerts };
+  } finally {
+    releaseLock();
   }
-  const projectsRefreshed = refreshTrunkMemory(home);
-  return { digested, projectsRefreshed, driftAlerts };
 }
 
 function truncateToChars(text: string, maxChars: number, suffix = "…"): string {
@@ -1706,14 +2163,49 @@ function truncateToChars(text: string, maxChars: number, suffix = "…"): string
   return text.slice(0, maxChars - suffix.length).trimEnd() + suffix;
 }
 
+function buildGoalBlockForWake(home: string, project: string): string {
+  // Prefer live SQLite query (<0.5ms) so new & superseded decisions appear in wake immediately without needing dream or GOAL.md!
+  const fromDb = withReadonlyIndex(home, (db) => {
+    const cnt = (
+      db
+        .query("SELECT COUNT(*) AS n FROM cards WHERE project = ? AND status = 'active' AND card_type != 'profile'")
+        .get(project) as any
+    )?.n;
+    const rows = db
+      .query(
+        `SELECT id, title, card_type
+         FROM cards
+         WHERE project = ? AND status = 'active' AND card_type != 'profile'
+         ORDER BY updated DESC
+         LIMIT 8`
+      )
+      .all(project) as Array<{ id: string; title: string; card_type: string }>;
+    return { cnt: Number(cnt || 0), rows };
+  });
+
+  if (fromDb && fromDb.cnt > 0) {
+    let goal = `# ${project} — Recent Activity\n\nActive cards: ${fromDb.cnt}\n\n## Recent Highlights\n`;
+    for (const r of fromDb.rows) {
+      goal += `- [${r.card_type}] **${r.title}** (\`${r.id}\`)\n`;
+    }
+    return goal.trim();
+  }
+
+  const goalPath = path.join(home, "projects", project, "GOAL.md");
+  if (fs.existsSync(goalPath)) {
+    return fs.readFileSync(goalPath, "utf8").trim();
+  }
+  return "";
+}
+
 /**
  * Token-budgeted, Identity-First Wake-Up:
  * Strictly enforces `budget` tokens (default 600) by prioritizing:
  *   1. Active Project Identity (`PROJECT.md`) + Drift Alerts (highest priority)
  *   2. Mapped Canonical Skills (`skills/*.md`)
  *   3. `USER.md`
- *   4. `MEMORY.md` Trunk table (excludes private projects; trims excess rows if over budget)
- *   5. `GOAL.md` Recent Activity highlights (trimmed first if over budget)
+ *   4. Live Trunk table (computed from live PROJECT.md files so hand-edited private profiles hide immediately!)
+ *   5. Recent Activity highlights (live from SQLite / GOAL.md; trimmed first if over budget)
  */
 export function wakeContext(home: string, opts: { project?: string; cwd?: string; budget?: number } = {}): string {
   const maxTokens = Math.max(1, opts.budget ?? 600);
@@ -1729,9 +2221,13 @@ export function wakeContext(home: string, opts: { project?: string; cwd?: string
   const userPath = path.join(home, "USER.md");
   if (fs.existsSync(userPath)) userBlock = fs.readFileSync(userPath, "utf8").trim();
 
-  let trunkBlock = "";
-  const memPath = path.join(home, "MEMORY.md");
-  if (fs.existsSync(memPath)) trunkBlock = fs.readFileSync(memPath, "utf8").trim();
+  // Compute live Trunk table directly from PROJECT.md files + fast counts so hand-edited private profiles are hidden immediately
+  const liveTrunk = buildTrunkMarkdown(home);
+  let trunkBlock = liveTrunk.projectsCount > 0 ? liveTrunk.markdown.trim() : "";
+  if (!trunkBlock) {
+    const memPath = path.join(home, "MEMORY.md");
+    if (fs.existsSync(memPath)) trunkBlock = fs.readFileSync(memPath, "utf8").trim();
+  }
 
   let identityBlock = "";
   let skillsBlock = "";
@@ -1767,10 +2263,7 @@ export function wakeContext(home: string, opts: { project?: string; cwd?: string
       skillsBlock = sLines.join("\n");
     }
 
-    const goalPath = path.join(home, "projects", resolvedProject, "GOAL.md");
-    if (fs.existsSync(goalPath)) {
-      goalBlock = fs.readFileSync(goalPath, "utf8").trim();
-    }
+    goalBlock = buildGoalBlockForWake(home, resolvedProject);
   }
 
   // Assemble in display order, strictly enforcing token budget (out.length <= maxChars)

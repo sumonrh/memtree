@@ -17,16 +17,43 @@ function Invoke-Checked {
   }
 }
 
+function Assert-NoGitConflicts {
+  param([string]$RepoDir)
+  $gitDir = Join-Path $RepoDir ".git"
+  foreach ($marker in @("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD")) {
+    if (Test-Path (Join-Path $gitDir $marker)) {
+      throw "Git repository has an unfinished operation ($marker). Resolve it manually before syncing."
+    }
+  }
+  $unmerged = git ls-files -u
+  if ($LASTEXITCODE -ne 0) {
+    throw "git ls-files -u failed with exit code $LASTEXITCODE"
+  }
+  if ($unmerged) {
+    throw "Unmerged conflicted files detected in Git index. Resolve conflicts manually before syncing."
+  }
+}
+
+function Assert-NoConflictMarkersInMarkdown {
+  param([string]$RepoDir)
+  $files = Get-ChildItem -Path $RepoDir -Recurse -File -Filter "*.md" | Where-Object {
+    $_.FullName -notmatch '[\\/]\.git[\\/]' -and $_.FullName -notmatch '[\\/]\.index[\\/]'
+  }
+  foreach ($f in $files) {
+    $hit = Select-String -Path $f.FullName -Pattern '^(<{7} |={7}$|>{7} )' -Quiet
+    if ($hit) {
+      throw "Conflict markers detected in $($f.FullName). Refusing to commit or push."
+    }
+  }
+}
+
 $isGitRepo = $PushGit -and (Test-Path (Join-Path $HomeDir ".git"))
 
 if ($isGitRepo) {
   Push-Location $HomeDir
   try {
-    # Pull remote changes before dreaming so newly pulled cards are included cleanly
-    $hasUpstream = (git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $hasUpstream) {
-      Invoke-Checked "git" @("pull", "--rebase", "--autostash")
-    }
+    Assert-NoGitConflicts $HomeDir
+    Assert-NoConflictMarkersInMarkdown $HomeDir
   } finally {
     Pop-Location
   }
@@ -37,6 +64,9 @@ Invoke-Checked $MemTreeBin @("--home", $HomeDir, "dream", "--scan")
 if ($isGitRepo) {
   Push-Location $HomeDir
   try {
+    Assert-NoGitConflicts $HomeDir
+    Assert-NoConflictMarkersInMarkdown $HomeDir
+
     $changes = git status --porcelain
     if ($LASTEXITCODE -ne 0) {
       throw "git status failed with exit code $LASTEXITCODE"
@@ -49,8 +79,15 @@ if ($isGitRepo) {
 
     $hasUpstream = (git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null)
     if ($LASTEXITCODE -eq 0 -and $hasUpstream) {
-      # Pull again in case remote advanced during dream, then push only if ahead
-      Invoke-Checked "git" @("pull", "--rebase", "--autostash")
+      # Pull onto clean committed tree (no --autostash) and abort cleanly on any conflict!
+      & git pull --rebase
+      if ($LASTEXITCODE -ne 0) {
+        & git rebase --abort 2>$null
+        throw "git pull --rebase conflicted or failed; aborted rebase cleanly. Resolve manually."
+      }
+      Assert-NoGitConflicts $HomeDir
+      Assert-NoConflictMarkersInMarkdown $HomeDir
+
       $ahead = (git rev-list --count '@{u}..HEAD').Trim()
       if ($LASTEXITCODE -ne 0) {
         throw "git rev-list failed with exit code $LASTEXITCODE"

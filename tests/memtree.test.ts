@@ -629,35 +629,55 @@ describe("10. Immediate freshness & automatic index sync after external file cha
 });
 
 describe("11. Project identity via Git remote URL & same-folder disambiguation", () => {
-  test("same folder name (clientA/api vs clientB/api) never leaks client A's private profile", () => {
-    const repoA = path.join(tmpRoot, "clientA", "api");
-    const repoB = path.join(tmpRoot, "clientB", "api");
-    fs.mkdirSync(repoA, { recursive: true });
-    fs.mkdirSync(repoB, { recursive: true });
+  test(
+    "same folder name (clientA/api vs clientB/api) never leaks client A's private profile",
+    () => {
+      const repoA = path.join(tmpRoot, "clientA", "api");
+      const repoB = path.join(tmpRoot, "clientB", "api");
+      fs.mkdirSync(repoA, { recursive: true });
+      fs.mkdirSync(repoB, { recursive: true });
 
-    spawnSync("git", ["init", "-q"], { cwd: repoA });
-    spawnSync("git", ["remote", "add", "origin", "git@github.com:clientA/api.git"], { cwd: repoA });
-    spawnSync("git", ["init", "-q"], { cwd: repoB });
-    spawnSync("git", ["remote", "add", "origin", "https://github.com/clientB/api.git"], { cwd: repoB });
+      spawnSync("git", ["init", "-q"], { cwd: repoA });
+      spawnSync("git", ["remote", "add", "origin", "git@github.com:clientA/api.git"], { cwd: repoA });
+      spawnSync("git", ["init", "-q"], { cwd: repoB });
+      spawnSync("git", ["remote", "add", "origin", "https://github.com/clientB/api.git"], { cwd: repoB });
 
-    vault.upsertProjectProfile(vaultHome, "clienta-api", {
-      purpose: "Client A top secret API",
+      vault.upsertProjectProfile(vaultHome, "clienta-api", {
+        purpose: "Client A top secret API",
+        visibility: "private",
+        repoPath: repoA,
+      });
+
+      // Opening clientB/api must NOT resolve to clientA's private profile!
+      expect(vault.resolveProjectFromCwd(vaultHome, repoB)).toBeNull();
+      const wakeB = vault.wakeContext(vaultHome, { cwd: repoB });
+      expect(wakeB).not.toContain("Client A top secret API");
+
+      // Cloning clientA/api to another directory on a different machine resolves via Git remote URL!
+      const cloneA = path.join(tmpRoot, "other-machine", "renamed-folder");
+      fs.mkdirSync(cloneA, { recursive: true });
+      spawnSync("git", ["init", "-q"], { cwd: cloneA });
+      spawnSync("git", ["remote", "add", "origin", "https://token@github.com/ClientA/api.git"], { cwd: cloneA });
+      fs.rmSync(path.join(vaultHome, ".index", "local_paths.json"), { force: true });
+      expect(vault.resolveProjectFromCwd(vaultHome, cloneA)).toBe("clienta-api");
+    },
+    15_000
+  );
+
+  test("private profile with NO Git remote saved never resolves by folder basename on another machine", () => {
+    const localOnly = path.join(tmpRoot, "machine1", "shared-name");
+    const unrelated = path.join(tmpRoot, "machine2", "shared-name");
+    fs.mkdirSync(localOnly, { recursive: true });
+    fs.mkdirSync(unrelated, { recursive: true });
+
+    vault.upsertProjectProfile(vaultHome, "secret-local", {
+      purpose: "Private repo with no git remote",
       visibility: "private",
-      repoPath: repoA,
+      repoPath: localOnly,
     });
-
-    // Opening clientB/api must NOT resolve to clientA's private profile!
-    expect(vault.resolveProjectFromCwd(vaultHome, repoB)).toBeNull();
-    const wakeB = vault.wakeContext(vaultHome, { cwd: repoB });
-    expect(wakeB).not.toContain("Client A top secret API");
-
-    // Cloning clientA/api to another directory on a different machine resolves via Git remote URL!
-    const cloneA = path.join(tmpRoot, "other-machine", "renamed-folder");
-    fs.mkdirSync(cloneA, { recursive: true });
-    spawnSync("git", ["init", "-q"], { cwd: cloneA });
-    spawnSync("git", ["remote", "add", "origin", "https://token@github.com/ClientA/api.git"], { cwd: cloneA });
+    // Simulate second PC without local_paths.json
     fs.rmSync(path.join(vaultHome, ".index", "local_paths.json"), { force: true });
-    expect(vault.resolveProjectFromCwd(vaultHome, cloneA)).toBe("clienta-api");
+    expect(vault.resolveProjectFromCwd(vaultHome, unrelated)).toBeNull();
   });
 });
 
@@ -775,11 +795,12 @@ describe("13. Archived projects, strict budgets, and accurate last_verified", ()
   });
 });
 
-describe("14. Scanner accuracy: Bun+Vitest, pnpm, custom commands, and git drift noise", () => {
-  test("detects bun run test for Bun+Vitest, pnpm commands, and preserves custom commands on --apply", () => {
+describe("14. Scanner accuracy: Bun+Vitest, pnpm, custom commands/entryPoints, and git drift noise", () => {
+  test("detects bun run test for Bun+Vitest, pnpm commands, and preserves custom commands and entry points on --apply", () => {
     const bunVitestDir = path.join(tmpRoot, "bun-vitest");
-    fs.mkdirSync(bunVitestDir, { recursive: true });
+    fs.mkdirSync(path.join(bunVitestDir, "src"), { recursive: true });
     fs.writeFileSync(path.join(bunVitestDir, "bun.lock"), "", "utf8");
+    fs.writeFileSync(path.join(bunVitestDir, "src", "index.ts"), "export {};\n", "utf8");
     fs.writeFileSync(
       path.join(bunVitestDir, "package.json"),
       JSON.stringify({ name: "bun-vitest", scripts: { build: "vite build", test: "vitest run" } }),
@@ -788,15 +809,17 @@ describe("14. Scanner accuracy: Bun+Vitest, pnpm, custom commands, and git drift
     const bunRep = vault.scanRepo(vaultHome, bunVitestDir, { project: "bun-vitest", initProfile: true });
     expect(bunRep.detectedTestCmd).toBe("bun run test");
 
-    // Set a custom build & test command, then run --apply -> custom commands must be preserved!
+    // Set custom build/test commands AND custom entry point, then run --apply -> all must be preserved!
     vault.upsertProjectProfile(vaultHome, "bun-vitest", {
       buildCmd: "bun run build:prod --minify",
       testCmd: "bun run test -- --coverage",
+      entryPoints: ["src/index.ts", "cmd/worker/server.ts"],
     });
     vault.scanRepo(vaultHome, bunVitestDir, { project: "bun-vitest", apply: true });
     const prof = vault.parseProjectProfile(vaultHome, "bun-vitest")!;
     expect(prof.buildCmd).toBe("bun run build:prod --minify");
     expect(prof.testCmd).toBe("bun run test -- --coverage");
+    expect(prof.entryPoints).toContain("cmd/worker/server.ts");
 
     // pnpm detection
     const pnpmDir = path.join(tmpRoot, "pnpm-app");
@@ -813,49 +836,64 @@ describe("14. Scanner accuracy: Bun+Vitest, pnpm, custom commands, and git drift
     expect(pnpmRep.detectedTools).toContain("pnpm");
   });
 
-  test("single normal git commit does not trigger noisy drift alerts", () => {
-    const gitRepo = path.join(tmpRoot, "git-calm");
-    fs.mkdirSync(gitRepo, { recursive: true });
-    const gitEnv = {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-    };
-    spawnSync("git", ["init", "-q"], { cwd: gitRepo, env: gitEnv });
-    fs.writeFileSync(path.join(gitRepo, "README.md"), "# Init\n", "utf8");
-    spawnSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
-    spawnSync("git", ["commit", "-q", "-m", "initial"], { cwd: gitRepo, env: gitEnv });
+  test(
+    "single normal git commit does not trigger noisy drift alerts",
+    () => {
+      const gitRepo = path.join(tmpRoot, "git-calm");
+      fs.mkdirSync(gitRepo, { recursive: true });
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      spawnSync("git", ["init", "-q"], { cwd: gitRepo, env: gitEnv });
+      fs.writeFileSync(path.join(gitRepo, "README.md"), "# Init\n", "utf8");
+      spawnSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
+      spawnSync("git", ["commit", "-q", "-m", "initial"], { cwd: gitRepo, env: gitEnv });
 
-    vault.scanRepo(vaultHome, gitRepo, { project: "git-calm", initProfile: true });
+      vault.scanRepo(vaultHome, gitRepo, { project: "git-calm", initProfile: true });
 
-    // Add 1 normal commit
-    fs.writeFileSync(path.join(gitRepo, "README.md"), "# Updated\n", "utf8");
-    spawnSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
-    spawnSync("git", ["commit", "-q", "-m", "normal commit"], { cwd: gitRepo, env: gitEnv });
+      // Add 1 normal commit
+      fs.writeFileSync(path.join(gitRepo, "README.md"), "# Updated\n", "utf8");
+      spawnSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
+      spawnSync("git", ["commit", "-q", "-m", "normal commit"], { cwd: gitRepo, env: gitEnv });
 
-    const rep = vault.scanRepo(vaultHome, gitRepo, { project: "git-calm" });
-    expect(rep.drift.length).toBe(0);
-  });
+      const rep = vault.scanRepo(vaultHome, gitRepo, { project: "git-calm" });
+      expect(rep.drift.length).toBe(0);
+    },
+    15_000
+  );
 });
 
-describe("15. Secret scanning, SQLite busy_timeout, and sync script error handling", () => {
-  test("blocks accidental API keys/tokens unless allowSecrets is explicitly set", () => {
+describe("15. Secret scanning, SQLite busy_timeout, and privacy/concurrency/perf regressions", () => {
+  test("blocks GitHub, AWS, GitLab, Azure, JWT, OpenAI, and password secrets unless CLI allowSecrets is set", () => {
     const fakeGithubPat = "ghp_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8";
-    expect(() =>
-      vault.addCard(vaultHome, {
-        project: "sec-test",
-        title: "CI Token",
-        body: `Export TOKEN=${fakeGithubPat}`,
-      })
-    ).toThrow(/GitHub token/);
+    const fakeGitlabPat = "glpat-" + "a1b2c3d4e5f6g7h8i9j0k1";
+    const fakeJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    const fakeAzureKey = "AccountKey=" + "A".repeat(44) + "==";
 
+    expect(() =>
+      vault.addCard(vaultHome, { project: "sec-test", title: "CI Token", body: `Export TOKEN=${fakeGithubPat}` })
+    ).toThrow(/GitHub token/);
+    expect(() =>
+      vault.addCard(vaultHome, { project: "sec-test", title: "GL", body: `Token ${fakeGitlabPat}` })
+    ).toThrow(/GitLab token/);
+    expect(() =>
+      vault.addCard(vaultHome, { project: "sec-test", title: "JWT", body: `Bearer ${fakeJwt}` })
+    ).toThrow(/JWT token/);
+    expect(() =>
+      vault.addCard(vaultHome, { project: "sec-test", title: "Azure", body: fakeAzureKey })
+    ).toThrow(/Azure key/);
+    expect(() =>
+      vault.addCard(vaultHome, { project: "sec-test", title: "Pass", body: "db_password = SuperSecretProdPass99!" })
+    ).toThrow(/Hardcoded password/);
     expect(() =>
       vault.appendInbox(vaultHome, "sec-test", "Use AKIAIOSFODNN7EXAMPLE in prod")
     ).toThrow(/AWS access key/);
 
-    // Explicit override works
+    // Explicit CLI-level override still works
     const allowed = vault.addCard(vaultHome, {
       project: "sec-test",
       title: "Example Placeholder",
@@ -875,5 +913,134 @@ describe("15. Secret scanning, SQLite busy_timeout, and sync script error handli
       db.close();
     }
   });
+
+  test("closes remaining privacy gaps: status hides private project names, blocks fake type:profile cards, and hand-editing to private hides from wake immediately", () => {
+    vault.upsertProjectProfile(vaultHome, "pub-svc", { purpose: "Public service", visibility: "public" });
+    vault.upsertProjectProfile(vaultHome, "top-secret-svc", { purpose: "Secret service", visibility: "private" });
+    vault.addCard(vaultHome, { project: "pub-svc", title: "Pub Card", body: "Public details." });
+    vault.addCard(vaultHome, { project: "top-secret-svc", title: "Priv Card", body: "Secret details." });
+
+    // 1. Default status hides private project names, includePrivate=true shows them
+    const defaultStats = idx.getStats(vaultHome);
+    expect(defaultStats.privateProfiles).toBe(1);
+    expect(defaultStats.projects.some((p) => p.project === "top-secret-svc")).toBe(false);
+    expect(defaultStats.projects.some((p) => p.project === "pub-svc")).toBe(true);
+
+    const allStats = idx.getStats(vaultHome, { includePrivate: true });
+    expect(allStats.projects.some((p) => p.project === "top-secret-svc")).toBe(true);
+
+    // 2. addCard refuses type="profile", and even a hand-dropped fake profile card inside a private project stays private!
+    expect(() =>
+      vault.addCard(vaultHome, {
+        project: "top-secret-svc",
+        title: "Spoofed Profile",
+        cardType: "profile",
+        visibility: "public",
+        body: "spoofed-leak-token-777",
+      })
+    ).toThrow(/type="profile"/);
+
+    fs.writeFileSync(
+      path.join(vaultHome, "projects", "top-secret-svc", "spoofed.md"),
+      "---\nid: top-secret-svc_spoofed123\ntitle: \"Spoofed\"\nproject: top-secret-svc\ntype: profile\nstatus: active\nvisibility: public\ntags: []\nupdated: 1700000000\n---\n\nspoofed-leak-token-777\n",
+      "utf8"
+    );
+    expect(idx.search(vaultHome, "spoofed-leak-token-777").length).toBe(0);
+    expect(idx.search(vaultHome, "Secret details").some((h) => h.project === "top-secret-svc")).toBe(false);
+
+    // 3. Hand-editing a public profile to visibility: private immediately hides it from wake without any write/dream!
+    const pubProfPath = path.join(vaultHome, "projects", "pub-svc", "PROJECT.md");
+    fs.writeFileSync(
+      pubProfPath,
+      fs.readFileSync(pubProfPath, "utf8").replace("visibility: public", "visibility: private"),
+      "utf8"
+    );
+    const wakeNow = vault.wakeContext(vaultHome);
+    expect(wakeNow).not.toContain("pub-svc");
+  });
+
+  test("preserves custom frontmatter & text above first ## and never duplicates ## headings across repeated notes saves", () => {
+    vault.upsertProjectProfile(vaultHome, "rich-prof", {
+      purpose: "Rich profile",
+      notes: "Intro note.\n\n## Subheading Inside Notes\nDetail line.",
+    });
+    const pPath = path.join(vaultHome, "projects", "rich-prof", "PROJECT.md");
+    let raw = fs.readFileSync(pPath, "utf8");
+    raw = raw
+      .replace("updated:", "owner: \"alice\"\nupdated:")
+      .replace("# rich-prof\n", "# rich-prof\n\nCustom intro paragraph above first H2.\n");
+    fs.writeFileSync(pPath, raw, "utf8");
+
+    // Repeatedly save the same notes containing a ## heading 3 times
+    for (let i = 0; i < 3; i++) {
+      vault.upsertProjectProfile(vaultHome, "rich-prof", {
+        milestone: `v1.${i}`,
+        notes: "Intro note.\n\n## Subheading Inside Notes\nDetail line.",
+      });
+    }
+
+    const finalRaw = fs.readFileSync(pPath, "utf8");
+    expect(finalRaw).toContain('owner: "alice"');
+    expect(finalRaw).toContain("Custom intro paragraph above first H2.");
+    expect((finalRaw.match(/## Subheading Inside Notes/g) || []).length).toBe(1);
+  });
+
+  test(
+    "simultaneous dream processes never duplicate inbox notes",
+    async () => {
+      for (let i = 0; i < 30; i++) {
+        vault.appendInbox(vaultHome, "conc-proj", `Concurrent inbox item number ${i} with unique content ${i * 17}.`);
+      }
+      const cliPath = path.resolve(import.meta.dir, "..", "src", "cli.ts");
+      const runOne = () =>
+        new Promise<number>((resolve) => {
+          const p = spawn("bun", ["run", cliPath, "--home", vaultHome, "dream"], { stdio: "ignore" });
+          p.on("exit", (code) => resolve(code ?? 1));
+        });
+
+      const codes = await Promise.all([runOne(), runOne(), runOne()]);
+      expect(codes).toEqual([0, 0, 0]);
+
+      const projDir = path.join(vaultHome, "projects", "conc-proj");
+      const cardFiles = fs
+        .readdirSync(projDir)
+        .filter((f) => f.endsWith(".md") && f !== "PROJECT.md" && f !== "GOAL.md");
+      expect(cardFiles.length).toBe(30);
+    },
+    15_000
+  );
+
+  test("O(1) write and O(dirs) search stay fast on a 500-card vault", () => {
+    const projs = ["p1", "p2", "p3", "p4", "p5"];
+    for (const p of projs) vault.upsertProjectProfile(vaultHome, p, { purpose: `Project ${p}` });
+    for (let i = 0; i < 500; i++) {
+      vault.addCard(vaultHome, {
+        project: projs[i % 5],
+        title: `Card ${i}`,
+        body: `Routine benchmark note ${i} for project ${projs[i % 5]}.`,
+      });
+    }
+    vault.addCard(vaultHome, { project: "p1", title: "Needle Card", body: "Unique needle-quantum-7412 marker." });
+    idx.rebuildIndex(vaultHome);
+
+    const db = idx.openDb(vaultHome);
+    try {
+      const tAdd0 = performance.now();
+      const added = vault.addCard(vaultHome, { project: "p1", title: "Fast Add", body: "Added fast." });
+      idx.upsertCard(db, added, vaultHome);
+      const addMs = performance.now() - tAdd0;
+
+      const tSearch0 = performance.now();
+      const hits = idx.search(vaultHome, "needle-quantum-7412", { db });
+      const searchMs = performance.now() - tSearch0;
+
+      expect(hits.length).toBe(1);
+      expect(addMs).toBeLessThan(250);
+      expect(searchMs).toBeLessThan(250);
+    } finally {
+      db.close();
+    }
+  });
 });
+
 

@@ -279,7 +279,7 @@ async function main(): Promise<void> {
       if (!id) throw new Error("Missing card id. Usage: memtree delete <id>");
       const res = vault.deleteCard(home, id);
       const db = idx.openDb(home);
-      idx.deleteCardFromIndex(db, res.id);
+      idx.deleteCardFromIndex(db, res.id, home, res.relPath);
       db.close();
       console.log(`Deleted [${res.id}] (${res.relPath})`);
       break;
@@ -385,10 +385,18 @@ async function main(): Promise<void> {
     case "dream": {
       const t0 = performance.now();
       const scanRepos = hasFlag(sub, "--scan");
+      const fullReindex = hasFlag(sub, "--reindex");
       const res = vault.runDream(home, { scanRepos });
-      const indexed = idx.rebuildIndex(home);
+      let indexedSummary: string;
+      if (fullReindex) {
+        const indexed = idx.rebuildIndex(home);
+        indexedSummary = `rebuilt ${indexed} cards`;
+      } else {
+        const synced = idx.syncIndex(home);
+        indexedSummary = `synced +${synced.addedOrUpdated}/-${synced.deleted} cards`;
+      }
       console.log(
-        `Dreams complete in ${(performance.now() - t0).toFixed(1)} ms: digested ${res.digested} inbox items, refreshed ${res.projectsRefreshed} projects, indexed ${indexed} cards.`
+        `Dreams complete in ${(performance.now() - t0).toFixed(1)} ms: digested ${res.digested} inbox items, refreshed ${res.projectsRefreshed} projects, ${indexedSummary}.`
       );
       if (res.driftAlerts.length > 0) {
         console.log("Drift alerts detected (surfaced on next wake):");
@@ -405,7 +413,8 @@ async function main(): Promise<void> {
       break;
     }
     case "status": {
-      const s = idx.getStats(home);
+      const includePrivate = hasFlag(sub, "--include-private");
+      const s = idx.getStats(home, { includePrivate });
       console.log(
         `MemTree Status — ${home} (${s.activeCards} active, ${s.profiles} profiles [${s.privateProfiles} private], ${s.skills} skills, ${s.supersededCards} superseded, ${s.hebbianEdges} edges)`
       );

@@ -4,16 +4,16 @@
 
 MemTree combines three biological distribution systems into one tiny local engine with **zero cloud APIs**, **zero heavy vector DBs**, and **zero mandatory CPU/GPU embeddings**:
 
-- **Tree (Vascular):** `USER.md` + `MEMORY.md` (with 1-line project purposes & status) form the lightweight **Trunk**; each repository gets its own isolated Markdown **Branch** (`projects/<repo>/`) with a pinned **`PROJECT.md`** identity profile (preserving hand-written `##` sections) and auto-refreshed `GOAL.md` recent activity. Machine-local repo paths stay in gitignored `.index/local_paths.json` while `PROJECT.md` stores a normalized Git `repo_remote` URL and portable `repo_name` so same-named folders never collide.
-- **Private-Project Isolation:** Mark sensitive repos `visibility: private` (or pass `--visibility private` on `scan --init-profile`) to enforce project-level privacy at query time—hiding all existing cards and project-local skills from `MEMORY.md` trunk, unscoped search, and cross-project wikilinks. Unknown/malformed `visibility` values fail closed to `private`. *(Note: `visibility: private` is a cross-project recall boundary; cards remain plain Markdown in your vault, so sync your vault to a **private** Git repository and add extra `.gitignore` rules for strictly local-only branches. Built-in secret scanning also blocks accidental API keys/tokens unless overridden.)*
-- **Digestive (Metabolic):** `< 1 ms` non-blocking `inbox/` capture + atomic `memtree dream --scan` consolidation + **bidirectional manifest/git drift detection** (Bun/Vitest, pnpm, Yarn, npm, Cargo, Go, Python, local skills, significant git divergence) surfaced in `wake` and safely applicable via `memtree scan --apply` without overwriting curated fields or custom build/test commands.
-- **Nervous System:** SQLite FTS5 (BM25) **Spinal Reflex** (with Unicode/CJK/C++/C# support, stop-word filtering, relevance cutoff, `busy_timeout`, and automatic incremental refresh on file changes) + **Hebbian** co-retrieval graph + `[[wikilink]]` 1-hop expansion + **single-source-of-truth canonical skills** (`skills/*.md`) + query-time project status filtering (`active` vs `paused | archived | superseded`) + strict token budgets on both `search` and `wake` + `edit`/`delete` and `author` tracking.
+- **Tree (Vascular):** `USER.md` + live Trunk summaries form the lightweight **Trunk**; each repository gets its own isolated Markdown **Branch** (`projects/<repo>/`) with a pinned **`PROJECT.md`** identity profile (preserving custom frontmatter, header lines, and hand-written `##` sections). Machine-local repo paths stay in gitignored `.index/local_paths.json` while `PROJECT.md` stores a normalized Git `repo_remote` URL and portable `repo_name`. Generated `MEMORY.md` and `projects/*/GOAL.md` caches are `.gitignored` so multi-device sync never hits generated-file merge conflicts.
+- **Private-Project Isolation:** Mark sensitive repos `visibility: private` (or pass `--visibility private` on `scan --init-profile`) to enforce project-level privacy at query time—hiding all existing cards, repo-local skills, and project names from `wake`, `status`, unscoped search, and cross-project wikilinks. Private profiles never auto-resolve by folder basename alone, and unknown/malformed `visibility` values fail closed to `private`. *(Note: `visibility: private` is a cross-project recall boundary; cards remain plain Markdown in your vault, so sync your vault to a **private** Git repository and add extra `.gitignore` rules for strictly local-only branches. Built-in secret scanning blocks API keys, tokens, JWTs, private keys, DB credentials, and passwords, and cannot be bypassed over MCP.)*
+- **Digestive (Metabolic):** `< 1 ms` non-blocking `inbox/` capture + locked, atomic `memtree dream --scan` consolidation (safe under concurrent runs, incremental index sync) + **bidirectional manifest/git drift detection** (Bun/Vitest, pnpm, Yarn, npm, Cargo, Go, Python, local skills, significant git divergence) surfaced in `wake` and safely applicable via `memtree scan --apply` without overwriting curated fields, custom entry points, or custom build/test commands.
+- **Nervous System:** SQLite FTS5 (BM25) **Spinal Reflex** (with Unicode/CJK/C++/C# support, stop-word filtering, relevance cutoff, `busy_timeout`, and O(dirs) automatic incremental refresh on file/Git changes) + **Hebbian** co-retrieval graph + `[[wikilink]]` 1-hop expansion + **single-source-of-truth canonical skills** (`skills/*.md`) + query-time project status filtering (`active` vs `paused | archived | superseded`) + strict token budgets on both `search` and `wake` + `edit`/`delete` and `author` tracking.
 - **Automatic Session Awareness:** Includes a thin, zero-duplication **Antigravity `PreInvocation` wake hook** (`antigravity-plugin/`) that delegates directly to `memtree wake --cwd <workspace> --budget 600`.
-- **Multi-Device Sync via Private GitHub:** Plain Markdown files (with JSON-encoded YAML 1.2 lists) are the source of truth; `.index/` is `.gitignored` and automatically refreshes changed, added, or deleted Markdown files on the next search/read after `git pull`.
+- **Multi-Device Sync via Private GitHub:** Plain Markdown files (with JSON-encoded YAML 1.2 lists) are the source of truth; `.index/`, `MEMORY.md`, and `projects/*/GOAL.md` are `.gitignored`, `.index/memtree.sqlite3` auto-syncs after `git pull`, and `scripts/dream-sync.{ps1,sh}` abort cleanly on any merge conflict instead of pushing conflict markers.
 
 ---
 
-## Fair Head-to-Head Benchmark (v0.3.0 vs. ChromaDB + CPU MiniLM Memory)
+## Fair Head-to-Head Benchmark (v0.3.0 Baseline vs. ChromaDB + CPU MiniLM Memory)
 
 Apples-to-apples comparison on **21,502 exported memories across 7 projects** (**19,455 unique cards** in MemTree after dropping 2,039 exact duplicates), comparing **single MCP server vs. single MCP server** (Warm MCP vs. Warm MCP, and Cold CLI vs. Cold CLI):
 
@@ -40,7 +40,7 @@ Requires [Bun](https://bun.sh) (`bun:sqlite` FTS5 and `bun test` are built in �
 # 1. Clone, test, & build standalone binary
 git clone https://github.com/sumonrh/memtree.git
 cd memtree
-bun test        # runs automated test suite (privacy, data safety, Unicode, skills, drift, budgets, MCP, hook)
+bun test        # runs automated test suite (privacy, data safety, concurrency, Unicode, drift, budgets, MCP, hook)
 bun run build   # creates dist/memtree.exe (or run directly via `bun run src/cli.ts`)
 
 # 2. Initialize your personal Markdown vault at ~/.memtree
@@ -91,17 +91,17 @@ bun run build   # creates dist/memtree.exe (or run directly via `bun run src/cli
 ```
 
 ### Exposed MCP Tools (11)
-- `memtree_wake` — Strictly token-budgeted, identity-first wake-up (`USER.md` → `MEMORY.md` → pinned `PROJECT.md` → Drift Alerts → Mapped Canonical Skills → `GOAL.md`).
-- `memtree_profile` — Create or partially update a pinned `PROJECT.md` profile (preserving custom `##` sections and `last_verified`).
-- `memtree_scan` — Zero-ML bidirectional manifest & git scanner (bootstrap, detect drift, or safely `--apply` manifest changes while preserving custom build/test commands).
-- `memtree_search` — Fast FTS5 BM25 + Hebbian/wikilink recall with auto-sync, Unicode/CJK/C++/C# support, relevance cutoff, query-time visibility & archived-project filtering, staleness flags, and strict token budgets.
-- `memtree_add` — Save a Markdown card (`decision | fix | goal | note | skill`) with random unique IDs, `author` tracking, secret scanning, and immediate `supersedes` / `wake` updates.
-- `memtree_edit` — Edit an existing memory card by ID and immediately refresh the index and `GOAL.md`.
+- `memtree_wake` — Strictly token-budgeted, identity-first wake-up (`USER.md` → live public Trunk → pinned `PROJECT.md` → Drift Alerts → Mapped Canonical Skills → live Recent Activity).
+- `memtree_profile` — Create or partially update a pinned `PROJECT.md` profile (preserving custom frontmatter, header lines, `##` sections, and `last_verified`).
+- `memtree_scan` — Zero-ML bidirectional manifest & git scanner (bootstrap, detect drift, or safely `--apply` manifest changes while preserving custom build/test commands and entry points).
+- `memtree_search` — Fast FTS5 BM25 + Hebbian/wikilink recall with O(dirs) auto-sync, Unicode/CJK/C++/C# support, relevance cutoff, query-time visibility & archived-project filtering, staleness flags, and strict token budgets.
+- `memtree_add` — Save a Markdown card (`decision | fix | goal | note | skill`) with random unique IDs, `author` tracking, enforced secret scanning, and immediate `supersedes` / `wake` updates.
+- `memtree_edit` — Edit an existing memory card by ID and immediately update the index.
 - `memtree_delete` — Delete a bad or obsolete memory card by ID from disk and index.
 - `memtree_read` — Read full Markdown card or profile by ID.
 - `memtree_inbox` — Non-blocking capture into `inbox/queue.jsonl`.
-- `memtree_dream` — Atomically digest inbox, refresh `MEMORY.md` (excluding private projects) & `GOAL.md` (preserving `PROJECT.md`), optionally scan repos for drift, and rebuild `.index/memtree.sqlite3`.
-- `memtree_status` — Show project branches, profiles, private counts, skills, Hebbian edges, and disk usage.
+- `memtree_dream` — Run locked, atomic inbox digestion, refresh `MEMORY.md` & `GOAL.md`, optionally scan repos for drift, and incrementally sync `.index/memtree.sqlite3`.
+- `memtree_status` — Show project branches (hiding private project names unless `include_private=true`), profiles, private counts, skills, Hebbian edges, and disk usage.
 
 ### 2. Automatic Session-Start Wake Hook (Antigravity)
 Copy `antigravity-plugin/` to `~/.gemini/config/plugins/memtree/` and restart Antigravity. On turn 1 of every conversation, it delegates directly to `memtree wake --cwd <workspace> --budget 600` (disable anytime with `MEMTREE_DISABLE_HOOK=1`).

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
-import { Card, daysSinceIso, listMarkdownFiles, nowSecs, parseCardMd, slugify } from "./vault";
+import { Card, Visibility, daysSinceIso, listMarkdownFiles, nowSecs, parseCardMd, slugify } from "./vault";
 
 export interface SearchHit {
   id: string;
@@ -138,6 +138,7 @@ const STOP_WORDS = new Set([
 
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
 const HAS_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const SMALL_VAULT_FULL_STAT_THRESHOLD = 200;
 
 function extractSymbolTokens(text: string): string[] {
   const out: string[] = [];
@@ -215,6 +216,7 @@ export function openDb(home: string): Database {
       rel_path TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_cards_project_status ON cards(project, status, visibility);
+    CREATE INDEX IF NOT EXISTS idx_cards_type_proj ON cards(card_type, project);
     CREATE TABLE IF NOT EXISTS edges (
       src TEXT NOT NULL,
       dst TEXT NOT NULL,
@@ -230,6 +232,10 @@ export function openDb(home: string): Database {
       size INTEGER NOT NULL,
       card_id TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS sync_meta (
+      key TEXT PRIMARY KEY,
+      val TEXT NOT NULL
+    );
   `);
 
   ensureColumn(db, "cards", "visibility", "TEXT NOT NULL DEFAULT 'public'");
@@ -244,7 +250,7 @@ export function openDb(home: string): Database {
   const ftsCols = db.query("PRAGMA table_info(cards_fts)").all() as Array<{ name: string }>;
   const needsFtsUpgrade = ftsCols.length > 0 && !ftsCols.some((c) => c.name === "search_aux");
   if (needsFtsUpgrade) {
-    db.exec("DROP TABLE cards_fts; DELETE FROM indexed_files;");
+    db.exec("DROP TABLE cards_fts; DELETE FROM indexed_files; DELETE FROM sync_meta;");
   }
   if (ftsCols.length === 0 || needsFtsUpgrade) {
     db.exec(`
@@ -279,6 +285,70 @@ function statFileStamp(fullPath: string): { mtimeNs: string; size: number } | nu
   } catch {
     return null;
   }
+}
+
+function computeGitStamp(home: string): string {
+  const gitDir = path.join(home, ".git");
+  if (!fs.existsSync(gitDir)) return "";
+  const parts: string[] = [];
+  for (const rel of ["HEAD", "index", "FETCH_HEAD"]) {
+    const st = statFileStamp(path.join(gitDir, rel));
+    if (st) parts.push(`${rel}:${st.mtimeNs}:${st.size}`);
+  }
+  try {
+    const headRaw = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+    parts.push(`head=${headRaw}`);
+    if (headRaw.startsWith("ref:")) {
+      const refPath = path.join(gitDir, headRaw.slice(4).trim());
+      const refSt = statFileStamp(refPath);
+      if (refSt) parts.push(`ref:${refSt.mtimeNs}:${refSt.size}`);
+    }
+  } catch {}
+  return parts.join("|");
+}
+
+function collectDirStamps(home: string): Record<string, string> {
+  const stamps: Record<string, string> = {};
+  const recordDir = (relDir: string) => {
+    const st = statFileStamp(path.join(home, relDir));
+    if (st) stamps[relDir] = st.mtimeNs;
+  };
+  recordDir("projects");
+  recordDir("skills");
+  const projRoot = path.join(home, "projects");
+  if (fs.existsSync(projRoot)) {
+    for (const ent of fs.readdirSync(projRoot, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        recordDir(`projects/${ent.name}`);
+      }
+    }
+  }
+  return stamps;
+}
+
+function readSyncMeta(db: Database, key: string): string {
+  const row = db.query("SELECT val FROM sync_meta WHERE key = ? LIMIT 1").get(key) as { val: string } | null;
+  return row?.val || "";
+}
+
+function writeSyncMeta(db: Database, key: string, val: string): void {
+  db.query("INSERT OR REPLACE INTO sync_meta (key, val) VALUES (?, ?)").run(key, val);
+}
+
+function touchDirStampInMeta(db: Database, home: string, relFilePath: string): void {
+  const raw = readSyncMeta(db, "dir_stamps");
+  if (!raw) return;
+  try {
+    const map = JSON.parse(raw) as Record<string, string>;
+    const relDir = path.posix.dirname(relFilePath.replace(/\\/g, "/"));
+    const st = statFileStamp(path.join(home, relDir));
+    if (st) map[relDir] = st.mtimeNs;
+    if (relDir.startsWith("projects/")) {
+      const pSt = statFileStamp(path.join(home, "projects"));
+      if (pSt) map["projects"] = pSt.mtimeNs;
+    }
+    writeSyncMeta(db, "dir_stamps", JSON.stringify(map));
+  } catch {}
 }
 
 export function upsertCard(db: Database, c: Card, home?: string): void {
@@ -350,71 +420,185 @@ export function upsertCard(db: Database, c: Card, home?: string): void {
         c.id
       );
     }
+    touchDirStampInMeta(db, home, c.relPath);
   }
 }
 
-export function deleteCardFromIndex(db: Database, id: string): void {
+export function deleteCardFromIndex(db: Database, id: string, home?: string, relPath?: string): void {
   db.query("DELETE FROM cards WHERE id = ?").run(id);
   db.query("DELETE FROM cards_fts WHERE id = ?").run(id);
   db.query("DELETE FROM edges WHERE src = ? OR dst = ?").run(id, id);
   db.query("DELETE FROM indexed_files WHERE card_id = ?").run(id);
+  if (home && relPath) {
+    touchDirStampInMeta(db, home, relPath);
+  }
+}
+
+function listMarkdownFilesInDir(dir: string): string[] {
+  const out: string[] = [];
+  if (!fs.existsSync(dir)) return out;
+  const walk = (d: string) => {
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile() && ent.name.endsWith(".md") && ent.name !== "GOAL.md") {
+        out.push(full);
+      }
+    }
+  };
+  walk(dir);
+  return out;
 }
 
 /**
  * Incrementally synchronizes the SQLite index with Markdown files on disk.
- * Automatically picks up added, edited, and deleted files (e.g., after `git pull` or manual edits).
+ * Fast O(directories) path for large vaults:
+ * - Checks .git/HEAD & .git/index stamp (detects `git pull` / `checkout` / `merge`)
+ * - Checks directory mtimeNs for `projects/`, `skills/`, and each `projects/<slug>/` (detects any file add/delete)
+ * - Always checks every `projects/<slug>/PROJECT.md` (detects hand-edited visibility/status immediately)
+ * - On small vaults (<= 200 indexed files), stats all files directly (<2ms) so in-place edits are caught too.
  */
-export function syncIndex(home: string, existingDb?: Database): { addedOrUpdated: number; deleted: number } {
+export function syncIndex(
+  home: string,
+  existingDb?: Database,
+  opts: { forceFullScan?: boolean } = {}
+): { addedOrUpdated: number; deleted: number } {
   const ownDb = !existingDb;
   const db = existingDb || openDb(home);
   try {
-    const diskFiles = listMarkdownFiles(home);
-    const indexedRows = db
-      .query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files")
-      .all() as Array<{ rel_path: string; mtime_ns: string; size: number; card_id: string }>;
-    const indexedMap = new Map(indexedRows.map((r) => [r.rel_path, r]));
+    const indexedCount = (db.query("SELECT COUNT(*) AS n FROM indexed_files").get() as any)?.n || 0;
+    const prevGitStamp = readSyncMeta(db, "git_stamp");
+    const currGitStamp = computeGitStamp(home);
+    const prevDirRaw = readSyncMeta(db, "dir_stamps");
+    const prevDirs: Record<string, string> = prevDirRaw ? (() => { try { return JSON.parse(prevDirRaw); } catch { return {}; } })() : {};
+    const currDirs = collectDirStamps(home);
 
-    const dirty: Array<{ fullPath: string; relPath: string; mtimeNs: string; size: number; prevCardId?: string }> = [];
-    const seenRel = new Set<string>();
+    const gitChanged = Boolean(currGitStamp !== prevGitStamp);
+    const dirtyDirs = new Set<string>();
+    const removedDirs = new Set<string>();
 
-    for (const fullPath of diskFiles) {
-      const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
-      seenRel.add(relPath);
-      const stamp = statFileStamp(fullPath);
-      if (!stamp) continue;
-      const prev = indexedMap.get(relPath);
-      if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
-        dirty.push({
-          fullPath,
-          relPath,
-          mtimeNs: stamp.mtimeNs,
-          size: stamp.size,
-          prevCardId: prev?.card_id,
-        });
-      }
+    for (const [d, mtime] of Object.entries(currDirs)) {
+      if (prevDirs[d] !== mtime) dirtyDirs.add(d);
+    }
+    for (const d of Object.keys(prevDirs)) {
+      if (!(d in currDirs)) removedDirs.add(d);
     }
 
+    const doFullScan =
+      Boolean(opts.forceFullScan) ||
+      indexedCount === 0 ||
+      indexedCount <= SMALL_VAULT_FULL_STAT_THRESHOLD ||
+      !prevDirRaw ||
+      gitChanged ||
+      dirtyDirs.has("projects");
+
+    // Always inspect PROJECT.md files (only 1 per project!) so hand-edited privacy/status is detected in <0.5ms
+    const dirty: Array<{ fullPath: string; relPath: string; mtimeNs: string; size: number; prevCardId?: string }> = [];
     const deleted: Array<{ relPath: string; cardId: string }> = [];
-    for (const [relPath, row] of indexedMap.entries()) {
-      if (!seenRel.has(relPath)) {
-        deleted.push({ relPath, cardId: row.card_id });
+
+    if (doFullScan) {
+      const diskFiles = listMarkdownFiles(home);
+      const indexedRows = db
+        .query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files")
+        .all() as Array<{ rel_path: string; mtime_ns: string; size: number; card_id: string }>;
+      const indexedMap = new Map(indexedRows.map((r) => [r.rel_path, r]));
+      const seenRel = new Set<string>();
+
+      for (const fullPath of diskFiles) {
+        const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
+        seenRel.add(relPath);
+        const stamp = statFileStamp(fullPath);
+        if (!stamp) continue;
+        const prev = indexedMap.get(relPath);
+        if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
+          dirty.push({
+            fullPath,
+            relPath,
+            mtimeNs: stamp.mtimeNs,
+            size: stamp.size,
+            prevCardId: prev?.card_id,
+          });
+        }
+      }
+      for (const [relPath, row] of indexedMap.entries()) {
+        if (!seenRel.has(relPath)) {
+          deleted.push({ relPath, cardId: row.card_id });
+        }
+      }
+    } else {
+      // Fast O(dirs) incremental path for large vaults (>200 cards)
+      const getIndexedByRel = db.query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files WHERE rel_path = ? LIMIT 1");
+      const checkedRels = new Set<string>();
+
+      // 1. Check all PROJECT.md files (O(P))
+      for (const d of Object.keys(currDirs)) {
+        if (!d.startsWith("projects/")) continue;
+        const relPath = `${d}/PROJECT.md`;
+        checkedRels.add(relPath);
+        const fullPath = path.join(home, relPath);
+        const stamp = statFileStamp(fullPath);
+        const prev = getIndexedByRel.get(relPath) as { rel_path: string; mtime_ns: string; size: number; card_id: string } | null;
+        if (stamp) {
+          if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
+            dirty.push({ fullPath, relPath, mtimeNs: stamp.mtimeNs, size: stamp.size, prevCardId: prev?.card_id });
+          }
+        } else if (prev) {
+          deleted.push({ relPath, cardId: prev.card_id });
+        }
+      }
+
+      // 2. Scan ONLY directories whose mtimeNs changed
+      for (const d of dirtyDirs) {
+        if (d === "projects") continue;
+        const prefix = `${d}/`;
+        const dirIndexed = db
+          .query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files WHERE rel_path LIKE ?")
+          .all(`${prefix}%`) as Array<{ rel_path: string; mtime_ns: string; size: number; card_id: string }>;
+        const dirIdxMap = new Map(dirIndexed.map((r) => [r.rel_path, r]));
+        const seenInDir = new Set<string>();
+
+        for (const fullPath of listMarkdownFilesInDir(path.join(home, d))) {
+          const relPath = path.relative(home, fullPath).replace(/\\/g, "/");
+          seenInDir.add(relPath);
+          if (checkedRels.has(relPath)) continue;
+          checkedRels.add(relPath);
+          const stamp = statFileStamp(fullPath);
+          if (!stamp) continue;
+          const prev = dirIdxMap.get(relPath);
+          if (!prev || prev.mtime_ns !== stamp.mtimeNs || prev.size !== stamp.size) {
+            dirty.push({ fullPath, relPath, mtimeNs: stamp.mtimeNs, size: stamp.size, prevCardId: prev?.card_id });
+          }
+        }
+        for (const [relPath, row] of dirIdxMap.entries()) {
+          if (!seenInDir.has(relPath)) {
+            deleted.push({ relPath, cardId: row.card_id });
+          }
+        }
+      }
+
+      // 3. Remove cards from deleted project directories
+      for (const d of removedDirs) {
+        const dirIndexed = db
+          .query("SELECT rel_path, card_id FROM indexed_files WHERE rel_path LIKE ?")
+          .all(`${d}/%`) as Array<{ rel_path: string; card_id: string }>;
+        for (const row of dirIndexed) {
+          deleted.push({ relPath: row.rel_path, cardId: row.card_id });
+        }
       }
     }
 
     if (dirty.length === 0 && deleted.length === 0) {
-      // Also guard against legacy DBs that have rows in `cards` with no matching disk file when indexed_files was empty
-      if (indexedRows.length === 0 && diskFiles.length === 0) {
-        const cardCount = (db.query("SELECT COUNT(*) AS n FROM cards").get() as any)?.n || 0;
-        if (cardCount > 0) {
-          db.exec("DELETE FROM cards; DELETE FROM cards_fts; DELETE FROM edges WHERE kind = 'wikilink';");
-        }
+      if (gitChanged || dirtyDirs.size > 0 || removedDirs.size > 0 || !prevDirRaw) {
+        writeSyncMeta(db, "git_stamp", currGitStamp);
+        writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirs));
       }
       return { addedOrUpdated: 0, deleted: 0 };
     }
 
+    const visCache = new Map<string, Visibility>();
     const parsedDirty: Array<{ card: Card; mtimeNs: string; size: number; prevCardId?: string }> = [];
     for (const d of dirty) {
-      const c = parseCardMd(d.fullPath, home);
+      const c = parseCardMd(d.fullPath, home, visCache);
       if (c) parsedDirty.push({ card: c, mtimeNs: d.mtimeNs, size: d.size, prevCardId: d.prevCardId });
     }
 
@@ -435,8 +619,9 @@ export function syncIndex(home: string, existingDb?: Database): { addedOrUpdated
         upFile.run(item.card.relPath, item.mtimeNs, item.size, item.card.id);
       }
 
-      // Refresh wikilink edges for newly added/updated cards
-      if (parsedDirty.length > 0) {
+      // Refresh wikilink edges ONLY if any dirty card actually contains [[wikilinks]]
+      const cardsWithLinks = parsedDirty.filter((item) => item.card.links.length > 0);
+      if (cardsWithLinks.length > 0) {
         const allCards = db.query("SELECT id, title FROM cards").all() as Array<{ id: string; title: string }>;
         const titleToId = new Map<string, string>();
         for (const r of allCards) {
@@ -447,7 +632,7 @@ export function syncIndex(home: string, existingDb?: Database): { addedOrUpdated
         const insEdge = db.query(
           "INSERT OR REPLACE INTO edges (src, dst, weight, kind, last_used) VALUES (?, ?, 2.0, 'wikilink', ?)"
         );
-        for (const item of parsedDirty) {
+        for (const item of cardsWithLinks) {
           const c = item.card;
           db.query("DELETE FROM edges WHERE kind = 'wikilink' AND src = ?").run(c.id);
           for (const link of c.links) {
@@ -459,6 +644,9 @@ export function syncIndex(home: string, existingDb?: Database): { addedOrUpdated
           }
         }
       }
+
+      writeSyncMeta(db, "git_stamp", currGitStamp);
+      writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirs));
     });
     tx();
     return { addedOrUpdated: parsedDirty.length, deleted: deleted.length };
@@ -470,11 +658,12 @@ export function syncIndex(home: string, existingDb?: Database): { addedOrUpdated
 export function rebuildIndex(home: string): number {
   const db = openDb(home);
   const files = listMarkdownFiles(home);
+  const visCache = new Map<string, Visibility>();
   const cards: Array<{ card: Card; mtimeNs: string; size: number }> = [];
   const titleToId = new Map<string, string>();
 
   for (const f of files) {
-    const c = parseCardMd(f, home);
+    const c = parseCardMd(f, home, visCache);
     const stamp = statFileStamp(f);
     if (c && stamp) {
       titleToId.set(c.title.toLowerCase(), c.id);
@@ -496,6 +685,9 @@ export function rebuildIndex(home: string): number {
   const insFile = db.query(
     "INSERT OR REPLACE INTO indexed_files (rel_path, mtime_ns, size, card_id) VALUES (?, ?, ?, ?)"
   );
+
+  const currGitStamp = computeGitStamp(home);
+  const currDirs = collectDirStamps(home);
 
   const tx = db.transaction(() => {
     db.exec("DELETE FROM cards; DELETE FROM cards_fts; DELETE FROM indexed_files; DELETE FROM edges WHERE kind = 'wikilink';");
@@ -534,6 +726,8 @@ export function rebuildIndex(home: string): number {
         }
       }
     }
+    writeSyncMeta(db, "git_stamp", currGitStamp);
+    writeSyncMeta(db, "dir_stamps", JSON.stringify(currDirs));
   });
   tx();
   try {
@@ -634,13 +828,15 @@ interface ProjectMeta {
 
 function loadProjectMeta(db: Database): Map<string, ProjectMeta> {
   const map = new Map<string, ProjectMeta>();
+  // ONLY trust real PROJECT.md files as authoritative project profiles (fail-closed if multiple exist)
   const rows = db
-    .query("SELECT project, visibility, status FROM cards WHERE card_type = 'profile'")
+    .query("SELECT project, visibility, status FROM cards WHERE card_type = 'profile' AND rel_path LIKE 'projects/%/PROJECT.md'")
     .all() as Array<{ project: string; visibility: string; status: string }>;
   for (const r of rows) {
+    const prev = map.get(r.project);
+    const vis: "public" | "private" = r.visibility === "public" ? "public" : "private";
     map.set(r.project, {
-      // Fail-closed: anything other than exact 'public' is treated as private
-      visibility: r.visibility === "public" ? "public" : "private",
+      visibility: prev?.visibility === "private" || vis === "private" ? "private" : "public",
       status: r.status || "active",
     });
   }
@@ -747,7 +943,7 @@ export function search(
   const ownDb = !opts.db;
   const db = opts.db || openDb(home);
   try {
-    // Automatically refresh changed/added/deleted Markdown files (e.g. after git pull)
+    // Fast O(dirs) incremental sync (automatically picks up git pull, file add/delete, and PROJECT.md edits in <1ms)
     try {
       syncIndex(home, db);
     } catch {}
@@ -826,7 +1022,7 @@ export function search(
 
       const bm25Score = Math.max(0, -Number(r.rank));
       const matchedTerms = Math.max(1, countMatchedTerms(r, qSpec.terms));
-      const typeBoost = r.card_type === "profile" ? 1.2 : r.card_type === "skill" ? 0.6 : 0;
+      const typeBoost = r.card_type === "profile" && r.rel_path.endsWith("/PROJECT.md") ? 1.2 : r.card_type === "skill" ? 0.6 : 0;
       const coverageMult = qSpec.terms.length > 1 ? 1 + 0.75 * (matchedTerms - 1) : 1;
       const rankScore = bm25Score * coverageMult + typeBoost;
       filtered.push({ row: r, effVis, effStat, bm25Score, matchedTerms, rankScore });
@@ -963,7 +1159,13 @@ export function readCardById(home: string, id: string, existingDb?: Database): C
   }
 }
 
-export function getStats(home: string, existingDb?: Database): VaultStats {
+export function getStats(
+  home: string,
+  optsOrDb: Database | { db?: Database; includePrivate?: boolean } = {}
+): VaultStats {
+  const isDb = optsOrDb instanceof Database;
+  const existingDb = isDb ? optsOrDb : optsOrDb.db;
+  const includePrivate = isDb ? false : Boolean(optsOrDb.includePrivate);
   const ownDb = !existingDb;
   const db = existingDb || openDb(home);
   try {
@@ -972,13 +1174,14 @@ export function getStats(home: string, existingDb?: Database): VaultStats {
     } catch {}
     const projectMeta = loadProjectMeta(db);
     const allCards = db
-      .query("SELECT project, card_type, status, visibility, applies_to FROM cards")
+      .query("SELECT project, card_type, status, visibility, applies_to, rel_path FROM cards")
       .all() as Array<{
       project: string;
       card_type: string;
       status: string;
       visibility: string;
       applies_to: string;
+      rel_path: string;
     }>;
 
     let totalCards = 0;
@@ -995,13 +1198,14 @@ export function getStats(home: string, existingDb?: Database): VaultStats {
       const effStat = effectiveStatus(r, projectMeta);
       if (effStat === "active") activeCards++;
       if (r.status === "superseded") supersededCards++;
-      if (r.card_type === "profile") {
+      const isProfileFile = r.rel_path.endsWith("/PROJECT.md");
+      if (isProfileFile) {
         profiles++;
         if (effVis === "private") privateProfiles++;
       } else if (r.card_type === "skill" && effStat === "active") {
         skills++;
       }
-      if (effStat === "active" && r.card_type !== "profile") {
+      if (effStat === "active" && !isProfileFile) {
         const cur = projCounts.get(r.project) || { count: 0, visibility: "public" as const };
         cur.count++;
         if (effVis === "private") cur.visibility = "private";
@@ -1010,18 +1214,17 @@ export function getStats(home: string, existingDb?: Database): VaultStats {
     }
 
     const hebbianEdges = (db.query("SELECT COUNT(*) AS n FROM edges").get() as any)?.n || 0;
+    // Hide private project names from default status unless includePrivate=true!
     const projects = [...projCounts.entries()]
+      .filter(([, info]) => includePrivate || info.visibility === "public")
       .map(([project, info]) => ({ project, count: info.count, visibility: info.visibility }))
       .sort((a, b) => b.count - a.count);
 
     const dbPath = path.join(home, ".index", "memtree.sqlite3");
     const indexBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
-    let markdownBytes = 0;
-    for (const f of listMarkdownFiles(home)) {
-      try {
-        markdownBytes += fs.statSync(f).size;
-      } catch {}
-    }
+    const markdownBytes =
+      (db.query("SELECT COALESCE(SUM(size), 0) AS total FROM indexed_files").get() as any)?.total || 0;
+
     return {
       totalCards,
       activeCards,

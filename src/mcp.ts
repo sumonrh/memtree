@@ -26,7 +26,7 @@ const TOOLS = [
   {
     name: "memtree_profile",
     description:
-      "Create or partially update a pinned project identity profile (projects/<project>/PROJECT.md). Preserves hand-written ## sections and last_verified unless explicitly updated. Machine-local repo_path stays in gitignored .index/local_paths.json; normalized repo_remote provides unique cross-machine identity.",
+      "Create or partially update a pinned project identity profile (projects/<project>/PROJECT.md). Preserves hand-written sections, header text, custom frontmatter, and last_verified unless explicitly updated.",
     inputSchema: {
       type: "object",
       properties: {
@@ -48,7 +48,6 @@ const TOOLS = [
         next_step: { type: "string" },
         last_verified: { type: "string", description: "YYYY-MM-DD" },
         notes: { type: "string" },
-        allow_secrets: { type: "boolean", description: "Override built-in secret scanner (default false)" },
       },
       required: ["project"],
     },
@@ -56,7 +55,7 @@ const TOOLS = [
   {
     name: "memtree_add",
     description:
-      "Save a clean Markdown memory card (decision, fix, goal, note, or canonical skill in skills/). Records author, scans for accidental secrets, updates superseded cards and wake immediately.",
+      "Save a clean Markdown memory card (decision, fix, goal, note, or canonical skill in skills/). Records author, blocks accidental secrets, and updates superseded cards and wake immediately.",
     inputSchema: {
       type: "object",
       properties: {
@@ -73,7 +72,6 @@ const TOOLS = [
         version: { type: "string" },
         last_verified: { type: "string", description: "YYYY-MM-DD verification date" },
         author: { type: "string", description: "Agent or user name that wrote this memory (defaults to MCP clientInfo.name)" },
-        allow_secrets: { type: "boolean", description: "Override built-in secret scanner (default false)" },
       },
       required: ["project", "title", "body"],
     },
@@ -81,7 +79,7 @@ const TOOLS = [
   {
     name: "memtree_edit",
     description:
-      "Edit an existing memory card by ID (title, body, type, status, visibility, tags, skill metadata, author) and immediately update the index and GOAL.md.",
+      "Edit an existing memory card by ID (title, body, type, status, visibility, tags, skill metadata, author) and immediately update the index.",
     inputSchema: {
       type: "object",
       properties: {
@@ -98,7 +96,6 @@ const TOOLS = [
         version: { type: "string" },
         last_verified: { type: "string" },
         author: { type: "string" },
-        allow_secrets: { type: "boolean", description: "Override built-in secret scanner (default false)" },
       },
       required: ["id"],
     },
@@ -118,7 +115,7 @@ const TOOLS = [
   {
     name: "memtree_wake",
     description:
-      "Strictly token-budgeted, identity-first wake-up context: USER.md + MEMORY.md trunk (public projects only) + pinned PROJECT.md + Drift Alerts + Mapped Canonical Skills + GOAL.md highlights.",
+      "Strictly token-budgeted, identity-first wake-up context: USER.md + live public Trunk + pinned PROJECT.md + Drift Alerts + Mapped Canonical Skills + live Recent Activity highlights.",
     inputSchema: {
       type: "object",
       properties: {
@@ -131,7 +128,7 @@ const TOOLS = [
   {
     name: "memtree_scan",
     description:
-      "Zero-ML bidirectional manifest & git scanner (<20ms). Detects added/removed stack, tools, commands (bun/pnpm/yarn/npm/cargo/go/python), local skills, and significant git drift; preserves custom build/test commands on apply.",
+      "Zero-ML bidirectional manifest & git scanner (<20ms). Detects added/removed stack, tools, commands (bun/pnpm/yarn/npm/cargo/go/python), local skills, and significant git drift; preserves custom build/test commands and entry points on apply.",
     inputSchema: {
       type: "object",
       properties: {
@@ -162,7 +159,6 @@ const TOOLS = [
         project: { type: "string" },
         text: { type: "string" },
         author: { type: "string" },
-        allow_secrets: { type: "boolean" },
       },
       required: ["project", "text"],
     },
@@ -170,7 +166,7 @@ const TOOLS = [
   {
     name: "memtree_dream",
     description:
-      "Run Dreams consolidation: atomically digest inbox queue, refresh MEMORY.md (excluding private projects) & GOAL.md (preserving PROJECT.md), optionally scan repos for drift, and rebuild SQLite FTS5 index.",
+      "Run Dreams consolidation under an exclusive lock: atomically digest inbox queue, refresh MEMORY.md & GOAL.md, optionally scan repos for drift, and incrementally sync SQLite FTS5 index.",
     inputSchema: {
       type: "object",
       properties: {
@@ -180,8 +176,13 @@ const TOOLS = [
   },
   {
     name: "memtree_status",
-    description: "Show MemTree stats: active/superseded cards, profiles, private profiles, skills, Hebbian edges, project branches, and disk usage.",
-    inputSchema: { type: "object", properties: {} },
+    description: "Show MemTree stats: active/superseded cards, profiles, private counts, skills, Hebbian edges, public project branches (hides private project names unless include_private=true), and disk usage.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_private: { type: "boolean", description: "Include private project names in project branch list (default false)" },
+      },
+    },
   },
 ];
 
@@ -282,7 +283,7 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         nextStep: args.next_step,
         lastVerified: args.last_verified,
         notes: args.notes,
-        allowSecrets: Boolean(args.allow_secrets),
+        // Secret scanning is always enforced over MCP
       });
       const pCard = vault.parseCardMd(path.join(home, "projects", prof.project, "PROJECT.md"), home);
       if (pCard) idx.upsertCard(db, pCard, home);
@@ -305,7 +306,6 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         version: args.version ? String(args.version) : null,
         lastVerified: args.last_verified ? String(args.last_verified) : null,
         author,
-        allowSecrets: Boolean(args.allow_secrets),
       });
       idx.upsertCard(db, card, home);
       return JSON.stringify({ saved: card.id, path: card.relPath, author: card.author }, null, 2);
@@ -328,7 +328,6 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
         version: args.version !== undefined ? String(args.version) : undefined,
         lastVerified: args.last_verified !== undefined ? String(args.last_verified) : undefined,
         author: args.author !== undefined ? String(args.author) : undefined,
-        allowSecrets: Boolean(args.allow_secrets),
       });
       idx.upsertCard(db, updated, home);
       return JSON.stringify({ updated: updated.id, path: updated.relPath, status: updated.status }, null, 2);
@@ -337,7 +336,7 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
       const id = String(args.id || "");
       if (!id) throw new Error("Missing id");
       const res = vault.deleteCard(home, id);
-      idx.deleteCardFromIndex(db, res.id);
+      idx.deleteCardFromIndex(db, res.id, home, res.relPath);
       return JSON.stringify({ deleted: res.id, path: res.relPath }, null, 2);
     }
     case "memtree_wake":
@@ -369,17 +368,16 @@ function dispatch(home: string, db: any, name: string, args: any, sessionAuthor:
       const author = args.author !== undefined ? String(args.author) : sessionAuthor;
       vault.appendInbox(home, String(args.project || "global"), String(args.text || ""), {
         author,
-        allowSecrets: Boolean(args.allow_secrets),
       });
       return JSON.stringify({ queued: true, project: args.project || "global" });
     }
     case "memtree_dream": {
       const res = vault.runDream(home, { scanRepos: Boolean(args.scan_repos) });
-      const indexed = idx.rebuildIndex(home);
-      return JSON.stringify({ ...res, indexedCards: indexed }, null, 2);
+      const synced = idx.syncIndex(home, db);
+      return JSON.stringify({ ...res, synced }, null, 2);
     }
     case "memtree_status":
-      return JSON.stringify(idx.getStats(home, db), null, 2);
+      return JSON.stringify(idx.getStats(home, { db, includePrivate: Boolean(args.include_private) }), null, 2);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }

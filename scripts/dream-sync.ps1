@@ -90,7 +90,7 @@ function Untrack-LegacyGeneratedCaches {
   if ($res.ExitCode -ne 0) { return }
   $tracked = @($res.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
   if ($tracked.Count -gt 0) {
-    $rmArgs = @("rm", "-q", "--cached", "--ignore-unmatch", "--") + $tracked
+    $rmArgs = @("rm", "-f", "-q", "--cached", "--ignore-unmatch", "--") + $tracked
     $rmRes = Invoke-Native -Command "git" -Arguments $rmArgs -CaptureOnly
     if ($rmRes.ExitCode -ne 0) {
       throw "Failed to untrack legacy generated caches (MEMORY.md / GOAL.md)."
@@ -112,7 +112,7 @@ function Try-ResolveGeneratedCacheOnlyConflicts {
       }
     }
     # All conflicted files are generated caches (MEMORY.md / projects/*/GOAL.md) from a pre-migration vault
-    $rmArgs = @("rm", "-q", "--cached", "--ignore-unmatch", "--") + $unmerged
+    $rmArgs = @("rm", "-f", "-q", "--cached", "--ignore-unmatch", "--") + $unmerged
     $rmRes = Invoke-Native -Command "git" -Arguments $rmArgs -CaptureOnly
     if ($rmRes.ExitCode -ne 0) { return $false }
 

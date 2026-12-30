@@ -311,6 +311,9 @@ async function main(): Promise<void> {
             `  ${i + 1}. [${h.project} / ${h.cardType}] ${h.title}${privTag}${staleTag} (id: ${h.id}, via: ${h.via}, score: ${h.score.toFixed(2)}${skillMeta}${authorMeta})\n     ${h.snippet}`
           );
         });
+        if (hits.length === 0 && idx.getIndexedFileCount(home) > 500) {
+          console.log("  Hint: large vault (>500 files) — if you edited Markdown files by hand, run `memtree index` to refresh.");
+        }
       }
       break;
     }
@@ -318,9 +321,19 @@ async function main(): Promise<void> {
       const budget = Number.parseInt(flagVal(sub, "--budget") || "600", 10);
       const project = flagVal(sub, "--project");
       const cwd = flagVal(sub, "--cwd");
-      // Check all vault files for hand-edits/superseded cards, fresh clones, and post-git-pull updates on wake
+      // When scoped to a project/cwd, stat only the active project (+ skills/PROJECT.md/dir_stamps/git)
+      // so 5,000-card wake stays fast while still catching hand-superseded/edited cards in the active project!
       try {
-        idx.syncIndex(home, undefined, { forceFullScan: true, projectHint: project });
+        const resolvedProj = project
+          ? vault.slugify(project)
+          : cwd
+            ? vault.resolveProjectFromCwd(home, cwd)
+            : null;
+        if (resolvedProj) {
+          idx.syncIndex(home, undefined, { statProject: resolvedProj, projectHint: resolvedProj });
+        } else {
+          idx.syncIndex(home, undefined, { forceFullScan: true });
+        }
       } catch {}
       process.stdout.write(
         vault.wakeContext(home, {

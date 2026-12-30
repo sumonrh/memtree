@@ -1278,20 +1278,35 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
     30_000
   );
 
-  test("secret scanner allows code/env refs and catches passphrases and JSON-style keys", () => {
-    // Allowed: code/env references and English prose
-    expect(() =>
-      vault.addCard(vaultHome, {
-        project: "sec",
-        title: "Safe Config Refs",
-        body: "api_key: process.env.API_KEY\nsecret_key: Bun.env.SECRET_KEY\naccess_token: refreshed every hour",
-      })
-    ).not.toThrow();
+  test("secret scanner allows code/env refs, file paths, and prose while catching passphrases, camelCase, AWS, and JSON keys", () => {
+    // Allowed: code/env references, property chains, file paths, kebab prose, and English prose words
+    for (const safeSample of [
+      "api_key: process.env.API_KEY",
+      "api_key: process.env['API_KEY']",
+      'api_key: process.env["API_KEY"]',
+      "api_key: os.environ['API_KEY']",
+      "secret_key: Bun.env.SECRET_KEY",
+      "password: req.body.password",
+      "secret_key: /etc/secrets/key.pem",
+      "password: C:\\Users\\alice\\secret.txt",
+      "api_key: config/secrets.json",
+      "secret_key: ~/.ssh/id_ed25519",
+      "api_key: must-be-rotated",
+      "password: authentication",
+      "access_token: refreshed every hour",
+    ]) {
+      expect(() =>
+        vault.addCard(vaultHome, { project: "sec", title: "Safe Note", body: safeSample })
+      ).not.toThrow();
+    }
 
-    // Blocked: passphrases, ALL_CAPS+digits passwords, and JSON-style secrets
+    // Blocked: passphrases, ALL_CAPS+digits passwords, camelCase keys, AWS_SECRET_ACCESS_KEY, and JSON-style secrets
     for (const secretSample of [
       "password: correcthorsebattery",
       "password: ILOVE_YOU_2024",
+      "apiKey: 'myRealSecretKey9876'",
+      'apiKey: "supersecretapikey"',
+      "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
       '{"api_key": "myRealSecretKey99"}',
       '{"password": "correcthorsebattery"}',
     ]) {
@@ -1321,7 +1336,37 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
     const indexedWake = vault.wakeContext(vaultHome, { project: "subproj" });
     expect(indexedWake).toContain("Nested JWT Policy");
   });
+
+  test(
+    "CLI prints a helpful memtree index hint when a >500-file search finds 0 hits (text mode only)",
+    () => {
+      vault.upsertProjectProfile(vaultHome, "huge", { purpose: "Hint test" });
+      for (let i = 0; i < 510; i++) {
+        fs.writeFileSync(
+          path.join(vaultHome, "projects", "huge", `huge-${i}.md`),
+          `---\nid: huge_${i}\ntitle: "Huge ${i}"\nproject: huge\ntype: note\nstatus: active\nvisibility: public\nupdated: 1700000000\n---\n\nfillerword${i}\n`,
+          "utf8"
+        );
+      }
+      idx.rebuildIndex(vaultHome);
+
+      const cliPath = path.resolve(import.meta.dir, "..", "src", "cli.ts");
+      const txtRes = spawnSync("bun", ["run", cliPath, "--home", vaultHome, "search", "nonexistentxyz999"], {
+        encoding: "utf8",
+      });
+      expect(txtRes.status).toBe(0);
+      expect(txtRes.stdout).toContain("memtree index");
+
+      const jsonRes = spawnSync("bun", ["run", cliPath, "--home", vaultHome, "search", "nonexistentxyz999", "--json"], {
+        encoding: "utf8",
+      });
+      expect(jsonRes.status).toBe(0);
+      expect(JSON.parse(jsonRes.stdout)).toEqual([]);
+    },
+    30_000
+  );
 });
+
 
 
 

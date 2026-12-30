@@ -521,19 +521,36 @@ export function deleteCardFromIndex(db: Database, id: string, _home?: string, re
   }
 }
 
+export function getIndexedFileCount(home: string, existingDb?: Database): number {
+  const ownDb = !existingDb;
+  const db = existingDb || openDb(home);
+  try {
+    return (db.query("SELECT COUNT(*) as n FROM indexed_files").get() as { n: number } | null)?.n || 0;
+  } catch {
+    return 0;
+  } finally {
+    if (ownDb) db.close();
+  }
+}
+
 /**
  * Incrementally synchronizes the SQLite index with Markdown files on disk.
  * Fast O(dirs) & exact design:
  * 1. Small vaults (<= 200 files), `.git` changes (`git pull`), or `forceFullScan` run a full stat pass.
  * 2. Large vaults (> 200 files) check `dir_stamps` (O(dirs), ~0.3ms) + every `projects/<slug>/PROJECT.md` (O(P))
- *    + any `dirtyRelPaths` from MCP fs.watch. When nothing changed, returns in < 1ms without reading `indexed_files`.
+ *    + any `dirtyRelPaths` from MCP fs.watch + optional `statProject` (for fast scoped `wake`).
  * 3. Writes invalidate (rather than overwrite) `dir_stamps[dir]`, so hand-added files in the same directory
  *    are NEVER masked even if MemTree writes another card before the next search.
  */
 export function syncIndex(
   home: string,
   existingDb?: Database,
-  opts: { forceFullScan?: boolean; projectHint?: string | null; dirtyRelPaths?: string[] } = {}
+  opts: {
+    forceFullScan?: boolean;
+    projectHint?: string | null;
+    statProject?: string | null;
+    dirtyRelPaths?: string[];
+  } = {}
 ): { addedOrUpdated: number; deleted: number; fullScanned: boolean } {
   const ownDb = !existingDb;
   const db = existingDb || openDb(home);
@@ -647,8 +664,44 @@ export function syncIndex(
         }
       }
 
+      // 2b. Optional scoped stat pass for a single active project (e.g. `memtree wake --project <p>`):
+      // catches hand-superseded / hand-edited cards in that project (including subfolders) without stat'ing all 5,000 files!
+      const statProjSlug = opts.statProject ? slugify(opts.statProject) : null;
+      const statDirsSet = new Set<string>();
+      if (statProjSlug) {
+        const projPrefix = `projects/${statProjSlug}`;
+        for (const relDir of Object.keys(currDirStamps)) {
+          if (relDir === projPrefix || relDir.startsWith(`${projPrefix}/`) || relDir === "skills" || relDir.startsWith("skills/")) {
+            statDirsSet.add(relDir);
+          }
+        }
+        for (const relDir of statDirsSet) {
+          const diskRelFiles = listImmediateMarkdownInDir(home, relDir);
+          const diskSet = new Set(diskRelFiles);
+          const prefix = `${relDir}/`;
+          const rows = db
+            .query("SELECT rel_path, mtime_ns, size, card_id FROM indexed_files WHERE rel_path LIKE ?")
+            .all(`${prefix}%`) as Array<{ rel_path: string; mtime_ns: string; size: number; card_id: string }>;
+          const directIndexed = new Map<string, { mtime_ns: string; size: number; card_id: string }>();
+          for (const r of rows) {
+            const rest = r.rel_path.slice(prefix.length);
+            if (!rest.includes("/")) directIndexed.set(r.rel_path, r);
+          }
+          for (const relPath of diskRelFiles) {
+            checkSingleRelPath(relPath, directIndexed.get(relPath) || null);
+          }
+          for (const [relPath, row] of directIndexed.entries()) {
+            if (!diskSet.has(relPath) && !deletedPathsSeen.has(relPath)) {
+              deletedPathsSeen.add(relPath);
+              deleted.push({ relPath, cardId: row.card_id });
+            }
+          }
+        }
+      }
+
       // 3. Reconcile ONLY directories whose mtime changed or whose stamp was invalidated
       for (const relDir of changedDirs) {
+        if (statDirsSet.has(relDir)) continue;
         const diskRelFiles = listImmediateMarkdownInDir(home, relDir);
         const diskSet = new Set(diskRelFiles);
         const prefix = `${relDir}/`;

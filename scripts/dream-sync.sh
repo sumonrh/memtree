@@ -62,7 +62,7 @@ untrack_legacy_generated_caches() {
   tracked="$(git -C "$repo" ls-files -- 'MEMORY.md' 'projects/*/GOAL.md' 2>/dev/null || true)"
   if [[ -n "$tracked" ]]; then
     while IFS= read -r rel; do
-      [[ -n "$rel" ]] && git -C "$repo" rm -q --cached --ignore-unmatch -- "$rel"
+      [[ -n "$rel" ]] && git -C "$repo" rm -f -q --cached --ignore-unmatch -- "$rel"
     done <<< "$tracked"
   fi
 }
@@ -83,7 +83,7 @@ try_resolve_generated_cache_only_conflicts() {
     done <<< "$unmerged"
     # All conflicted files are generated caches (MEMORY.md / projects/*/GOAL.md) from a pre-migration vault
     while IFS= read -r f; do
-      [[ -n "$f" ]] && git -C "$repo" rm -q --cached --ignore-unmatch -- "$f"
+      [[ -n "$f" ]] && git -C "$repo" rm -f -q --cached --ignore-unmatch -- "$f"
     done <<< "$unmerged"
     if GIT_EDITOR=true git -C "$repo" rebase --continue >/dev/null 2>&1; then
       return 0

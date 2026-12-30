@@ -133,19 +133,25 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   },
 ];
 
-const SECRET_ASSIGNMENT_RE =
-  /(?:["'`])?\b(password|passwd|passphrase|db_pass(?:word)?|client_secret|api_secret|api_key|access_token|auth_token|secret_key)(?:["'`])?\s*(?:=|:)\s*(["'`]?)([^\s"'`,;})]{8,})\2/gi;
+const SECRET_ASSIGNMENT_KEY_RE =
+  /(?:["'`])?\b([A-Za-z0-9_]*(?:password|passwd|passphrase|db_?pass(?:word)?|client_?secret|api_?secret|api_?key|access_?token|auth_?token|secret_?key|secret_?access_?key|private_?key))(?:["'`])?\s*(=|:)\s*/gi;
 
 const PLACEHOLDER_VAL_RE =
-  /^(?:\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true|replace[_-]?me)/i;
+  /^(?:\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true|replace[_-]?me|xxx+|todo\b)/i;
 
 const CODE_REF_VAL_RE =
-  /^(?:(?:process|bun|deno|import\.meta|globalThis)\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.(?:environ|getenv)\b[^\s]*|(?:env|config|settings|secrets|vault)\.[A-Za-z_][A-Za-z0-9_.]*\(?|\$[A-Z_][A-Z0-9_]*|\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>)$/i;
+  /^(?:(?:process|bun|deno|import\.meta|globalThis)\.env(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\s*['"][^'"]+['"]\s*\])|os\.(?:environ(?:\[\s*['"][^'"]+['"]\s*\]|\.get\([^)]*\))|getenv\([^)]*\))|ENV\[\s*['"][^'"]+['"]\s*\]|\$[A-Z_][A-Z0-9_]*|\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>)$/i;
+
+const MEMBER_CHAIN_RE =
+  /^(?!eyJ)[a-z_$][a-zA-Z0-9_$]{0,24}(?:\.[a-zA-Z_$][a-zA-Z0-9_$]{0,24}|\[\s*['"][A-Za-z0-9_.-]{1,40}['"]\s*\])+(?:\([^)]*\))?$/;
+
+const FILE_PATH_VAL_RE =
+  /^(?:https?:\/\/|\/|\.\/|\.\.\/|~[\\/]|[A-Za-z]:[\\/])|^[a-z0-9_.-]+(?:[\\/][a-z0-9_.-]+)+\.(?:pem|key|crt|cer|p12|pfx|jks|pub|txt|json|yaml|yml|toml|ini|conf|cfg|env|secret|secrets|ts|js|py|md)$/i;
 
 const ENV_VAR_NAME_RE =
   /^(?:(?:APP|ENV|VITE|NEXT_PUBLIC|NUXT|REACT_APP|AWS|GCP|GOOGLE|AZURE|GITHUB|GITLAB|OPENAI|ANTHROPIC|STRIPE|SLACK|DATABASE|DB|JWT|OAUTH|AUTH|SMTP|REDIS|PG|MYSQL|MONGO)_[A-Z0-9_]+|[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASS|PASSWORD|PASSWD|URL|URI|DSN|HOST|USER|ID|AUTH|CRED|CREDENTIALS))$/;
 
-const COMMON_STATUS_WORDS = new Set([
+const COMMON_PROSE_WORDS = new Set([
   "required",
   "optional",
   "disabled",
@@ -170,21 +176,45 @@ const COMMON_STATUS_WORDS = new Set([
   "verified",
   "managed",
   "injected",
+  "authentication",
+  "authorization",
+  "credentials",
+  "credential",
+  "plaintext",
+  "hardcoded",
+  "environment",
+  "production",
+  "development",
+  "middleware",
+  "secretmanager",
+  "keychain",
 ]);
 
-function looksLikeSecretValue(key: string, val: string, isQuoted: boolean, followedByProse: boolean): boolean {
+const ENGLISH_PROSE_SUFFIX_RE =
+  /^(?:[A-Z]?[a-z]{3,16})(?:tion|sion|ment|ness|ance|ence|ship|able|ible|ized|ised|ated|ting|ing|ed)$/;
+
+function looksLikeSecretValue(
+  key: string,
+  val: string,
+  isQuoted: boolean,
+  followedByProse: boolean
+): boolean {
   if (val.length < 8 || PLACEHOLDER_VAL_RE.test(val) || CODE_REF_VAL_RE.test(val)) return false;
   if (ENV_VAR_NAME_RE.test(val)) return false;
-  // Ignore URLs, file paths, ISO dates, or semver versions
-  if (/^(?:https?:\/\/|\/|\.\/|\.\.\/)/.test(val)) return false;
+  if (FILE_PATH_VAL_RE.test(val)) return false;
+  if (!isQuoted && MEMBER_CHAIN_RE.test(val)) return false;
+  // Ignore ISO dates or semver versions
   if (/^\d{4}-\d{2}-\d{2}$/.test(val) || /^v?\d+\.\d+\.\d+$/.test(val)) return false;
-  if (COMMON_STATUS_WORDS.has(val.toLowerCase())) return false;
+  if (COMMON_PROSE_WORDS.has(val.toLowerCase())) return false;
 
-  // Pure alphabetic strings (e.g. "refreshed" vs "correcthorsebattery")
+  // Unquoted lowercase kebab-case prose (e.g. "must-be-rotated", "auto-generated", "set-via-env")
+  if (!isQuoted && val.length <= 28 && /^[a-z]{2,15}(?:-[a-z]{2,15}){1,3}$/.test(val)) return false;
+
+  // Pure alphabetic strings (e.g. "refreshed", "authentication" vs "correcthorsebattery")
   if (/^[A-Za-z]+$/.test(val)) {
-    // Unquoted prose followed by more English words on the same line (e.g. "access_token: refreshed every hour")
     if (!isQuoted && followedByProse) return false;
-    // Quoted non-status alpha values (e.g. "api_key": "mysecretapikey", "password": "correcthorsebattery")
+    if (!isQuoted && ENGLISH_PROSE_SUFFIX_RE.test(val)) return false;
+    // Quoted non-status alpha values (e.g. "apiKey": "mysecretapikey", "password": "correcthorsebattery")
     if (isQuoted && val.length >= 10) return true;
     // Standalone unquoted passphrase on a password key (e.g. "password: correcthorsebattery")
     if (/pass/i.test(key) && val.length >= 10) return true;
@@ -199,9 +229,9 @@ function looksLikeSecretValue(key: string, val: string, isQuoted: boolean, follo
   const hasSymbol = /[^A-Za-z0-9]/.test(val);
   const classes = Number(hasLower) + Number(hasUpper) + Number(hasDigit) + Number(hasSymbol);
 
-  // High-entropy hex/base64/token-like string (16+ chars with digits or mixed case)
+  // High-entropy hex/base64/token-like string (16+ chars with digits or mixed case, including AWS secret keys)
   if (val.length >= 16 && /^[A-Za-z0-9+/=_-]+$/.test(val) && (hasDigit || (hasLower && hasUpper))) return true;
-  // Typical hardcoded password/secret (including ILOVE_YOU_2024, SuperS3cr3t!Pass99, sk_test_..., JSON tokens)
+  // Typical hardcoded password/secret (including ILOVE_YOU_2024, SuperS3cr3t!Pass99, apiKey: '...', JSON tokens)
   if (classes >= 3) return true;
   if (classes >= 2 && (hasDigit || hasSymbol)) return true;
   return false;
@@ -213,18 +243,37 @@ export function detectSecrets(text: string): string[] {
   for (const p of SECRET_PATTERNS) {
     if (p.re.test(text)) hits.push(p.name);
   }
-  SECRET_ASSIGNMENT_RE.lastIndex = 0;
+  SECRET_ASSIGNMENT_KEY_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = SECRET_ASSIGNMENT_RE.exec(text)) !== null) {
+  while ((m = SECRET_ASSIGNMENT_KEY_RE.exec(text)) !== null) {
     const key = m[1] || "";
-    const quote = m[2] || "";
-    const val = m[3] || "";
-    const matchEnd = m.index + m[0].length;
-    const nextNl = text.indexOf("\n", matchEnd);
-    const trailing = text.slice(matchEnd, nextNl === -1 ? text.length : nextNl);
+    const valStart = m.index + m[0].length;
+    const nextNl = text.indexOf("\n", valStart);
+    const lineRest = text.slice(valStart, nextNl === -1 ? text.length : nextNl);
+    if (!lineRest) continue;
+
+    let val = "";
+    let isQuoted = false;
+    let trailing = "";
+
+    const firstCh = lineRest[0];
+    if (firstCh === '"' || firstCh === "'" || firstCh === "`") {
+      const endQuote = lineRest.indexOf(firstCh, 1);
+      if (endQuote === -1) continue;
+      val = lineRest.slice(1, endQuote).trim();
+      isQuoted = true;
+      trailing = lineRest.slice(endQuote + 1);
+    } else {
+      // Unquoted expression: keep bracketed/parenthesized code refs intact (e.g. process.env['API_KEY'])
+      const tokMatch = lineRest.match(/^([^\s,;})]+(?:\['[^']+'\]|\["[^"]+"\]|\([^)]*\))?)/);
+      if (!tokMatch) continue;
+      val = tokMatch[1].replace(/[.,;:]+$/, "");
+      trailing = lineRest.slice(tokMatch[0].length);
+    }
+
     // Followed by natural English prose words on the same line (e.g. " every hour", " for admin login")
     const followedByProse = /^\s+[A-Za-z]{2,}/.test(trailing);
-    if (looksLikeSecretValue(key, val, Boolean(quote), followedByProse)) {
+    if (looksLikeSecretValue(key, val, isQuoted, followedByProse)) {
       hits.push("Hardcoded password or secret assignment");
       break;
     }

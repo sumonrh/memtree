@@ -318,9 +318,9 @@ async function main(): Promise<void> {
       const budget = Number.parseInt(flagVal(sub, "--budget") || "600", 10);
       const project = flagVal(sub, "--project");
       const cwd = flagVal(sub, "--cwd");
-      // Keep local index fresh on wake (handles fresh clones and post-git-pull sync immediately!)
+      // Check all vault files for hand-edits/superseded cards, fresh clones, and post-git-pull updates on wake
       try {
-        idx.syncIndex(home, undefined, { projectHint: project });
+        idx.syncIndex(home, undefined, { forceFullScan: true, projectHint: project });
       } catch {}
       process.stdout.write(
         vault.wakeContext(home, {

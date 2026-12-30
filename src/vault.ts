@@ -134,19 +134,64 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
 ];
 
 const SECRET_ASSIGNMENT_RE =
-  /\b(?:password|passwd|db_pass(?:word)?|client_secret|api_secret|api_key|access_token|auth_token|secret_key)\s*(?:=|:)\s*(["']?)([^\s"'`,;]{8,})\1/gi;
+  /(?:["'`])?\b(password|passwd|passphrase|db_pass(?:word)?|client_secret|api_secret|api_key|access_token|auth_token|secret_key)(?:["'`])?\s*(?:=|:)\s*(["'`]?)([^\s"'`,;})]{8,})\2/gi;
 
 const PLACEHOLDER_VAL_RE =
   /^(?:\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true|replace[_-]?me)/i;
 
-function looksLikeSecretValue(val: string): boolean {
-  if (val.length < 8 || PLACEHOLDER_VAL_RE.test(val)) return false;
-  // Ignore plain lowercase or Title-case English prose words (e.g. "refreshed", "encrypted", "Required")
-  if (/^[A-Za-z]+$/.test(val) && val.length < 24) return false;
-  // Ignore env-var-like ALL_CAPS identifiers (e.g. "MY_ACCESS_TOKEN")
-  if (/^[A-Z][A-Z0-9_]{7,}$/.test(val) && val.includes("_")) return false;
-  // Ignore URLs or file paths
-  if (/^(?:https?:\/\/|\/|\.\/)/.test(val)) return false;
+const CODE_REF_VAL_RE =
+  /^(?:(?:process|bun|deno|import\.meta|globalThis)\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.(?:environ|getenv)\b[^\s]*|(?:env|config|settings|secrets|vault)\.[A-Za-z_][A-Za-z0-9_.]*\(?|\$[A-Z_][A-Z0-9_]*|\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>)$/i;
+
+const ENV_VAR_NAME_RE =
+  /^(?:(?:APP|ENV|VITE|NEXT_PUBLIC|NUXT|REACT_APP|AWS|GCP|GOOGLE|AZURE|GITHUB|GITLAB|OPENAI|ANTHROPIC|STRIPE|SLACK|DATABASE|DB|JWT|OAUTH|AUTH|SMTP|REDIS|PG|MYSQL|MONGO)_[A-Z0-9_]+|[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASS|PASSWORD|PASSWD|URL|URI|DSN|HOST|USER|ID|AUTH|CRED|CREDENTIALS))$/;
+
+const COMMON_STATUS_WORDS = new Set([
+  "required",
+  "optional",
+  "disabled",
+  "enabled",
+  "encrypted",
+  "hashed",
+  "rotated",
+  "expired",
+  "missing",
+  "redacted",
+  "generated",
+  "configured",
+  "inherited",
+  "refreshed",
+  "unchanged",
+  "unknown",
+  "placeholder",
+  "deprecated",
+  "revoked",
+  "protected",
+  "validated",
+  "verified",
+  "managed",
+  "injected",
+]);
+
+function looksLikeSecretValue(key: string, val: string, isQuoted: boolean, followedByProse: boolean): boolean {
+  if (val.length < 8 || PLACEHOLDER_VAL_RE.test(val) || CODE_REF_VAL_RE.test(val)) return false;
+  if (ENV_VAR_NAME_RE.test(val)) return false;
+  // Ignore URLs, file paths, ISO dates, or semver versions
+  if (/^(?:https?:\/\/|\/|\.\/|\.\.\/)/.test(val)) return false;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(val) || /^v?\d+\.\d+\.\d+$/.test(val)) return false;
+  if (COMMON_STATUS_WORDS.has(val.toLowerCase())) return false;
+
+  // Pure alphabetic strings (e.g. "refreshed" vs "correcthorsebattery")
+  if (/^[A-Za-z]+$/.test(val)) {
+    // Unquoted prose followed by more English words on the same line (e.g. "access_token: refreshed every hour")
+    if (!isQuoted && followedByProse) return false;
+    // Quoted non-status alpha values (e.g. "api_key": "mysecretapikey", "password": "correcthorsebattery")
+    if (isQuoted && val.length >= 10) return true;
+    // Standalone unquoted passphrase on a password key (e.g. "password: correcthorsebattery")
+    if (/pass/i.test(key) && val.length >= 10) return true;
+    // Very long standalone concatenated alpha key
+    if (val.length >= 16) return true;
+    return false;
+  }
 
   const hasLower = /[a-z]/.test(val);
   const hasUpper = /[A-Z]/.test(val);
@@ -154,9 +199,9 @@ function looksLikeSecretValue(val: string): boolean {
   const hasSymbol = /[^A-Za-z0-9]/.test(val);
   const classes = Number(hasLower) + Number(hasUpper) + Number(hasDigit) + Number(hasSymbol);
 
-  // High-entropy hex/base64/token-like string (16+ chars with digits or 24+ mixed chars)
+  // High-entropy hex/base64/token-like string (16+ chars with digits or mixed case)
   if (val.length >= 16 && /^[A-Za-z0-9+/=_-]+$/.test(val) && (hasDigit || (hasLower && hasUpper))) return true;
-  // Typical hardcoded password/secret: >= 2 character classes including a digit or symbol (or >= 3 classes)
+  // Typical hardcoded password/secret (including ILOVE_YOU_2024, SuperS3cr3t!Pass99, sk_test_..., JSON tokens)
   if (classes >= 3) return true;
   if (classes >= 2 && (hasDigit || hasSymbol)) return true;
   return false;
@@ -171,8 +216,15 @@ export function detectSecrets(text: string): string[] {
   SECRET_ASSIGNMENT_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = SECRET_ASSIGNMENT_RE.exec(text)) !== null) {
-    const val = m[2] || "";
-    if (looksLikeSecretValue(val)) {
+    const key = m[1] || "";
+    const quote = m[2] || "";
+    const val = m[3] || "";
+    const matchEnd = m.index + m[0].length;
+    const nextNl = text.indexOf("\n", matchEnd);
+    const trailing = text.slice(matchEnd, nextNl === -1 ? text.length : nextNl);
+    // Followed by natural English prose words on the same line (e.g. " every hour", " for admin login")
+    const followedByProse = /^\s+[A-Za-z]{2,}/.test(trailing);
+    if (looksLikeSecretValue(key, val, Boolean(quote), followedByProse)) {
       hits.push("Hardcoded password or secret assignment");
       break;
     }
@@ -1645,6 +1697,29 @@ export function findCardFileById(
   return null;
 }
 
+function collectProjectCardFiles(projDir: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith(".")) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && ent.name.endsWith(".md") && ent.name !== "PROJECT.md" && ent.name !== "GOAL.md") {
+        out.push(full);
+      }
+    }
+  };
+  if (fs.existsSync(projDir)) walk(projDir);
+  return out;
+}
+
 function getFastProjectCardCounts(home: string): Map<string, number> {
   // Prefer SQLite index (O(1) grouped count across thousands of cards)
   const dbCounts = withReadonlyIndex(home, (db) => {
@@ -1670,14 +1745,8 @@ function getFastProjectCardCounts(home: string): Map<string, number> {
       if (dbCounts && dbCounts.has(proj)) {
         counts.set(proj, dbCounts.get(proj)!);
       } else {
-        // Fast filename count (zero file reads!)
-        let n = 0;
-        try {
-          for (const f of fs.readdirSync(path.join(projRoot, proj), { withFileTypes: true })) {
-            if (f.isFile() && f.name.endsWith(".md") && f.name !== "PROJECT.md" && f.name !== "GOAL.md") n++;
-          }
-        } catch {}
-        counts.set(proj, n);
+        // Fast recursive filename count (zero file reads!)
+        counts.set(proj, collectProjectCardFiles(path.join(projRoot, proj)).length);
       }
     }
   }
@@ -2229,16 +2298,9 @@ function truncateToChars(text: string, maxChars: number, suffix = "…"): string
 
 function buildGoalBlockForWake(home: string, project: string): string {
   const projDir = path.join(home, "projects", project);
-  const diskCardNames: string[] = [];
-  if (fs.existsSync(projDir)) {
-    for (const ent of fs.readdirSync(projDir, { withFileTypes: true })) {
-      if (ent.isFile() && ent.name.endsWith(".md") && ent.name !== "PROJECT.md" && ent.name !== "GOAL.md") {
-        diskCardNames.push(ent.name);
-      }
-    }
-  }
+  const diskCardPaths = collectProjectCardFiles(projDir);
 
-  // Prefer live SQLite query (<0.5ms) when DB is present and has the same file set as disk
+  // Prefer live SQLite query (<0.5ms) when DB is present and has the same file count as disk (including subfolders)
   const fromDb = withReadonlyIndex(home, (db) => {
     const dbFileCount = (
       db
@@ -2262,7 +2324,7 @@ function buildGoalBlockForWake(home: string, project: string): string {
     return { dbFileCount: Number(dbFileCount || 0), cnt: Number(cnt || 0), rows };
   });
 
-  if (fromDb && fromDb.dbFileCount === diskCardNames.length) {
+  if (fromDb && fromDb.dbFileCount === diskCardPaths.length) {
     if (fromDb.cnt > 0) {
       let goal = `# ${project} — Recent Activity\n\nActive cards: ${fromDb.cnt}\n\n## Recent Highlights\n`;
       for (const r of fromDb.rows) {
@@ -2273,10 +2335,10 @@ function buildGoalBlockForWake(home: string, project: string): string {
     return "";
   }
 
-  // Fresh clone or unsynced directory: read recent active cards directly from projects/<project>/
-  if (diskCardNames.length > 0) {
+  // Fresh clone or unsynced directory: read recent active cards directly from projects/<project>/**
+  if (diskCardPaths.length > 0) {
     const visCache = new Map<string, Visibility>();
-    let candidatePaths = diskCardNames.map((n) => path.join(projDir, n));
+    let candidatePaths = diskCardPaths;
     if (candidatePaths.length > 40) {
       candidatePaths = candidatePaths
         .map((p) => {
@@ -2297,7 +2359,7 @@ function buildGoalBlockForWake(home: string, project: string): string {
     }
     parsed.sort((a, b) => b.updated - a.updated);
     if (parsed.length > 0) {
-      const activeTotal = diskCardNames.length > 40 ? diskCardNames.length : parsed.length;
+      const activeTotal = diskCardPaths.length > 40 ? diskCardPaths.length : parsed.length;
       let goal = `# ${project} — Recent Activity\n\nActive cards: ${activeTotal}\n\n## Recent Highlights\n`;
       for (const c of parsed.slice(0, 8)) {
         goal += `- [${c.cardType}] **${c.title}** (\`${c.id}\`)\n`;

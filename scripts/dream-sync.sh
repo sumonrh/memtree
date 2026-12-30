@@ -140,10 +140,28 @@ if [[ "$IS_GIT_REPO" -eq 1 ]]; then
     else
       echo "No vault changes to push."
     fi
-  elif [[ -n "$CHANGES" ]]; then
-    git -C "$HOME_DIR" push
-    echo "Pushed MemTree updates to remote."
   else
-    echo "No vault changes to push."
+    if ! git -C "$HOME_DIR" remote get-url origin >/dev/null 2>&1; then
+      echo "No Git remote 'origin' configured; local vault changes saved."
+    else
+      BRANCH="$(git -C "$HOME_DIR" rev-parse --abbrev-ref HEAD)"
+      if [[ -z "$BRANCH" || "$BRANCH" == "HEAD" ]]; then
+        echo "Error: Detached HEAD with no upstream branch. Checkout a branch before pushing." >&2
+        exit 1
+      fi
+      if [[ -n "$(git -C "$HOME_DIR" ls-remote --heads origin "$BRANCH" 2>/dev/null || true)" ]]; then
+        if ! git -C "$HOME_DIR" pull --rebase origin "$BRANCH"; then
+          if ! try_resolve_generated_cache_only_conflicts "$HOME_DIR"; then
+            git -C "$HOME_DIR" rebase --abort >/dev/null 2>&1 || true
+            echo "Error: git pull --rebase origin $BRANCH conflicted or failed; aborted rebase cleanly. Resolve manually." >&2
+            exit 1
+          fi
+        fi
+        assert_no_git_conflicts "$HOME_DIR"
+        assert_no_conflict_markers "$HOME_DIR"
+      fi
+      git -C "$HOME_DIR" push -u origin "$BRANCH"
+      echo "Pushed MemTree updates to remote."
+    fi
   fi
 fi

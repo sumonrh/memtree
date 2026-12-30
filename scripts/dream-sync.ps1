@@ -6,15 +6,46 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# PowerShell 5.1 treats any stderr output from native executables (including normal git progress
+# like `From ...`, `To ...`, or `CONFLICT`) as a terminating NativeCommandError when
+# $ErrorActionPreference is "Stop". Wrap native calls with Continue + explicit $LASTEXITCODE checks.
+function Invoke-Native {
+  param(
+    [Parameter(Mandatory = $true)][string]$Command,
+    [string[]]$Arguments = @(),
+    [switch]$CaptureOnly
+  )
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $raw = & $Command @Arguments 2>&1
+    $rc = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  $lines = @()
+  foreach ($item in @($raw)) {
+    if ($null -ne $item) {
+      $text = $item.ToString()
+      $lines += $text
+      if (-not $CaptureOnly -and $text -ne "") {
+        Write-Host $text
+      }
+    }
+  }
+  return [pscustomobject]@{ ExitCode = $rc; Lines = $lines }
+}
+
 function Invoke-Checked {
   param(
     [Parameter(Mandatory = $true)][string]$Command,
     [string[]]$Arguments = @()
   )
-  & $Command @Arguments
-  if ($LASTEXITCODE -ne 0) {
-    throw "Command failed with exit code ${LASTEXITCODE}: $Command $($Arguments -join ' ')"
+  $res = Invoke-Native -Command $Command -Arguments $Arguments
+  if ($res.ExitCode -ne 0) {
+    throw "Command failed with exit code $($res.ExitCode): $Command $($Arguments -join ' ')"
   }
+  return $res
 }
 
 function Is-GeneratedCachePath {
@@ -31,11 +62,12 @@ function Assert-NoGitConflicts {
       throw "Git repository has an unfinished operation ($marker). Resolve it manually before syncing."
     }
   }
-  $unmerged = git ls-files -u
-  if ($LASTEXITCODE -ne 0) {
-    throw "git ls-files -u failed with exit code $LASTEXITCODE"
+  $res = Invoke-Native -Command "git" -Arguments @("ls-files", "-u") -CaptureOnly
+  if ($res.ExitCode -ne 0) {
+    throw "git ls-files -u failed with exit code $($res.ExitCode)"
   }
-  if ($unmerged) {
+  $unmerged = @($res.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
+  if ($unmerged.Count -gt 0) {
     throw "Unmerged conflicted files detected in Git index. Resolve conflicts manually before syncing."
   }
 }
@@ -54,10 +86,13 @@ function Assert-NoConflictMarkersInMarkdown {
 }
 
 function Untrack-LegacyGeneratedCaches {
-  $tracked = @(git ls-files -- "MEMORY.md" "projects/*/GOAL.md" 2>$null | Where-Object { $_ -and $_.Trim() -ne "" })
+  $res = Invoke-Native -Command "git" -Arguments @("ls-files", "--", "MEMORY.md", "projects/*/GOAL.md") -CaptureOnly
+  if ($res.ExitCode -ne 0) { return }
+  $tracked = @($res.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
   if ($tracked.Count -gt 0) {
-    & git rm -q --cached --ignore-unmatch -- @tracked
-    if ($LASTEXITCODE -ne 0) {
+    $rmArgs = @("rm", "-q", "--cached", "--ignore-unmatch", "--") + $tracked
+    $rmRes = Invoke-Native -Command "git" -Arguments $rmArgs -CaptureOnly
+    if ($rmRes.ExitCode -ne 0) {
       throw "Failed to untrack legacy generated caches (MEMORY.md / GOAL.md)."
     }
   }
@@ -66,7 +101,8 @@ function Untrack-LegacyGeneratedCaches {
 function Try-ResolveGeneratedCacheOnlyConflicts {
   $maxSteps = 20
   for ($step = 0; $step -lt $maxSteps; $step++) {
-    $unmerged = @(git diff --name-only --diff-filter=U 2>$null | Where-Object { $_ -and $_.Trim() -ne "" })
+    $diffRes = Invoke-Native -Command "git" -Arguments @("diff", "--name-only", "--diff-filter=U") -CaptureOnly
+    $unmerged = @($diffRes.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
     if ($unmerged.Count -eq 0) {
       return $false
     }
@@ -76,17 +112,18 @@ function Try-ResolveGeneratedCacheOnlyConflicts {
       }
     }
     # All conflicted files are generated caches (MEMORY.md / projects/*/GOAL.md) from a pre-migration vault
-    & git rm -q --cached --ignore-unmatch -- @unmerged
-    if ($LASTEXITCODE -ne 0) { return $false }
+    $rmArgs = @("rm", "-q", "--cached", "--ignore-unmatch", "--") + $unmerged
+    $rmRes = Invoke-Native -Command "git" -Arguments $rmArgs -CaptureOnly
+    if ($rmRes.ExitCode -ne 0) { return $false }
+
     $prevEditor = $env:GIT_EDITOR
     $env:GIT_EDITOR = "true"
     try {
-      & git rebase --continue 2>$null
-      $rc = $LASTEXITCODE
+      $contRes = Invoke-Native -Command "git" -Arguments @("rebase", "--continue") -CaptureOnly
     } finally {
       $env:GIT_EDITOR = $prevEditor
     }
-    if ($rc -eq 0) { return $true }
+    if ($contRes.ExitCode -eq 0) { return $true }
   }
   return $false
 }
@@ -103,7 +140,7 @@ if ($isGitRepo) {
   }
 }
 
-Invoke-Checked $MemTreeBin @("--home", $HomeDir, "dream", "--scan")
+[void](Invoke-Checked $MemTreeBin @("--home", $HomeDir, "dream", "--scan"))
 
 if ($isGitRepo) {
   Push-Location $HomeDir
@@ -114,48 +151,75 @@ if ($isGitRepo) {
     # Migrate legacy vaults that previously tracked generated MEMORY.md / projects/*/GOAL.md in Git
     Untrack-LegacyGeneratedCaches
 
-    $changes = git status --porcelain
-    if ($LASTEXITCODE -ne 0) {
-      throw "git status failed with exit code $LASTEXITCODE"
+    $statusRes = Invoke-Native -Command "git" -Arguments @("status", "--porcelain") -CaptureOnly
+    if ($statusRes.ExitCode -ne 0) {
+      throw "git status failed with exit code $($statusRes.ExitCode)"
     }
-    if ($changes) {
-      Invoke-Checked "git" @("add", "-A")
+    $changes = @($statusRes.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
+    if ($changes.Count -gt 0) {
+      [void](Invoke-Checked "git" @("add", "-A"))
       Untrack-LegacyGeneratedCaches
-      $staged = git diff --cached --name-only
-      if ($staged) {
+      $stagedRes = Invoke-Native -Command "git" -Arguments @("diff", "--cached", "--name-only") -CaptureOnly
+      $staged = @($stagedRes.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
+      if ($staged.Count -gt 0) {
         $stamp = Get-Date -Format "yyyy-MM-dd HH:mm"
-        Invoke-Checked "git" @("commit", "-m", "memtree dream sync ($stamp)")
+        [void](Invoke-Checked "git" @("commit", "-m", "memtree dream sync ($stamp)"))
       }
     }
 
-    $hasUpstream = (git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $hasUpstream) {
+    $upRes = Invoke-Native -Command "git" -Arguments @("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") -CaptureOnly
+    $hasUpstream = ($upRes.ExitCode -eq 0) -and ($upRes.Lines.Count -gt 0) -and ($upRes.Lines[0].Trim() -ne "")
+
+    if ($hasUpstream) {
       # Pull onto clean committed tree (no --autostash); auto-migrate ONLY generated cache conflicts, abort any real conflict!
-      & git pull --rebase
-      if ($LASTEXITCODE -ne 0) {
+      $pullRes = Invoke-Native -Command "git" -Arguments @("pull", "--rebase")
+      if ($pullRes.ExitCode -ne 0) {
         if (-not (Try-ResolveGeneratedCacheOnlyConflicts)) {
-          & git rebase --abort 2>$null
+          [void](Invoke-Native -Command "git" -Arguments @("rebase", "--abort") -CaptureOnly)
           throw "git pull --rebase conflicted or failed; aborted rebase cleanly. Resolve manually."
         }
       }
       Assert-NoGitConflicts $HomeDir
       Assert-NoConflictMarkersInMarkdown $HomeDir
 
-      $ahead = (git rev-list --count '@{u}..HEAD').Trim()
-      if ($LASTEXITCODE -ne 0) {
-        throw "git rev-list failed with exit code $LASTEXITCODE"
+      $aheadRes = Invoke-Native -Command "git" -Arguments @("rev-list", "--count", "@{u}..HEAD") -CaptureOnly
+      if ($aheadRes.ExitCode -ne 0) {
+        throw "git rev-list failed with exit code $($aheadRes.ExitCode)"
       }
-      if ([int]$ahead -gt 0) {
-        Invoke-Checked "git" @("push")
+      $ahead = [int](($aheadRes.Lines | Select-Object -First 1).Trim())
+      if ($ahead -gt 0) {
+        [void](Invoke-Checked "git" @("push"))
         Write-Host "Pushed MemTree updates to remote."
       } else {
         Write-Host "No vault changes to push."
       }
-    } elseif ($changes) {
-      Invoke-Checked "git" @("push")
-      Write-Host "Pushed MemTree updates to remote."
     } else {
-      Write-Host "No vault changes to push."
+      # Branch has no upstream yet: check if origin remote exists and set upstream cleanly
+      $originRes = Invoke-Native -Command "git" -Arguments @("remote", "get-url", "origin") -CaptureOnly
+      if ($originRes.ExitCode -ne 0) {
+        Write-Host "No Git remote 'origin' configured; local vault changes saved."
+      } else {
+        $branchRes = Invoke-Native -Command "git" -Arguments @("rev-parse", "--abbrev-ref", "HEAD") -CaptureOnly
+        $branch = if ($branchRes.Lines.Count -gt 0) { $branchRes.Lines[0].Trim() } else { "" }
+        if (-not $branch -or $branch -eq "HEAD") {
+          throw "Detached HEAD with no upstream branch. Checkout a branch before pushing."
+        }
+        $remoteBranchRes = Invoke-Native -Command "git" -Arguments @("ls-remote", "--heads", "origin", $branch) -CaptureOnly
+        $remoteExists = ($remoteBranchRes.ExitCode -eq 0) -and (@($remoteBranchRes.Lines | Where-Object { $_ -and $_.Trim() -ne "" }).Count -gt 0)
+        if ($remoteExists) {
+          $pullRes = Invoke-Native -Command "git" -Arguments @("pull", "--rebase", "origin", $branch)
+          if ($pullRes.ExitCode -ne 0) {
+            if (-not (Try-ResolveGeneratedCacheOnlyConflicts)) {
+              [void](Invoke-Native -Command "git" -Arguments @("rebase", "--abort") -CaptureOnly)
+              throw "git pull --rebase origin $branch conflicted or failed; aborted rebase cleanly. Resolve manually."
+            }
+          }
+          Assert-NoGitConflicts $HomeDir
+          Assert-NoConflictMarkersInMarkdown $HomeDir
+        }
+        [void](Invoke-Checked "git" @("push", "-u", "origin", $branch))
+        Write-Host "Pushed MemTree updates to remote."
+      }
     }
   } finally {
     Pop-Location

@@ -192,6 +192,7 @@ export async function serveStdio(home: string): Promise<void> {
   const watcher = idx.startVaultWatcher(home);
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   let sessionAuthor: string | null = process.env.MEMTREE_AUTHOR?.trim() || null;
+  let didStartupFullScan = false;
 
   const send = (obj: unknown) => {
     process.stdout.write(JSON.stringify(obj) + "\n");
@@ -233,7 +234,21 @@ export async function serveStdio(home: string): Promise<void> {
         send({ jsonrpc: "2.0", id: req.id, result: { tools: TOOLS } });
       } else if (method === "tools/call") {
         try {
-          const text = dispatch(home, db, watcher, params.name, params.arguments || {}, sessionAuthor);
+          if (!didStartupFullScan) {
+            try {
+              idx.syncIndex(home, db, { forceFullScan: true, dirtyRelPaths: watcher.drainDirty() });
+            } catch {}
+            didStartupFullScan = true;
+          }
+          const text = dispatch(
+            home,
+            db,
+            watcher,
+            params.name,
+            params.arguments || {},
+            sessionAuthor,
+            didStartupFullScan
+          );
           send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }] } });
         } catch (e: any) {
           send({
@@ -258,7 +273,8 @@ function dispatch(
   watcher: idx.VaultWatcher,
   name: string,
   args: any,
-  sessionAuthor: string | null
+  sessionAuthor: string | null,
+  didStartupFullScan: boolean
 ): string {
   switch (name) {
     case "memtree_search": {
@@ -270,6 +286,7 @@ function dispatch(
         includePrivate: Boolean(args.include_private),
         db,
         dirtyRelPaths: watcher.drainDirty(),
+        watcherActive: watcher.active && didStartupFullScan,
       });
       return JSON.stringify(hits, null, 2);
     }
@@ -358,7 +375,11 @@ function dispatch(
     }
     case "memtree_wake": {
       try {
-        idx.syncIndex(home, db, { projectHint: args.project, dirtyRelPaths: watcher.drainDirty() });
+        idx.syncIndex(home, db, {
+          forceFullScan: !watcher.active,
+          projectHint: args.project,
+          dirtyRelPaths: watcher.drainDirty(),
+        });
       } catch {}
       return vault.wakeContext(home, {
         project: args.project,

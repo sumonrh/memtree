@@ -35,6 +35,7 @@ export interface VaultStats {
 }
 
 export interface VaultWatcher {
+  active: boolean;
   drainDirty(): string[];
   close(): void;
 }
@@ -144,6 +145,7 @@ const STOP_WORDS = new Set([
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
 const HAS_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const SMALL_VAULT_FULL_STAT_THRESHOLD = 200;
+const ZERO_HIT_FALLBACK_MAX_FILES = 500;
 
 function extractSymbolTokens(text: string): string[] {
   const out: string[] = [];
@@ -281,7 +283,7 @@ export function startVaultWatcher(home: string): VaultWatcher {
   const dirty = new Set<string>();
   const watchers: fs.FSWatcher[] = [];
 
-  for (const sub of ["projects", "skills"]) {
+  for (const sub of ["projects", "skills", "global"]) {
     const dir = path.join(home, sub);
     if (!fs.existsSync(dir)) continue;
     try {
@@ -299,6 +301,7 @@ export function startVaultWatcher(home: string): VaultWatcher {
   }
 
   return {
+    active: watchers.length > 0,
     drainDirty(): string[] {
       if (dirty.size === 0) return [];
       const out = [...dirty];
@@ -1088,6 +1091,7 @@ export function search(
     includePrivate?: boolean;
     db?: Database;
     dirtyRelPaths?: string[];
+    watcherActive?: boolean;
   } = {}
 ): SearchHit[] {
   const ownDb = !opts.db;
@@ -1109,42 +1113,53 @@ export function search(
     const incPrivate = Boolean(opts.includePrivate);
     const candidateLimit = Math.max(limit * 6, 30);
 
-    const runFtsQuery = (): any[] =>
-      projFilter
-        ? (db
-            .query(
-              `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
-                      c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
-                      c.body, c.rel_path,
-                      bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
-                      snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
-               FROM cards_fts
-               JOIN cards c ON c.id = cards_fts.id
-               WHERE cards_fts MATCH ?
-                 AND (
-                   c.project = ?
-                   OR (c.card_type = 'skill' AND (c.applies_to LIKE ? OR c.applies_to LIKE '%|*|%'))
-                 )
-                 AND (? = 1 OR c.status = 'active')
-               ORDER BY rank ASC
-               LIMIT ?`
-            )
-            .all(qSpec.ftsQuery, projFilter, `%|${projFilter}|%`, incInactive ? 1 : 0, candidateLimit) as any[])
-        : (db
-            .query(
-              `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
-                      c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
-                      c.body, c.rel_path,
-                      bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
-                      snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
-               FROM cards_fts
-               JOIN cards c ON c.id = cards_fts.id
-               WHERE cards_fts MATCH ?
-                 AND (? = 1 OR c.status = 'active')
-               ORDER BY rank ASC
-               LIMIT ?`
-            )
-            .all(qSpec.ftsQuery, incInactive ? 1 : 0, candidateLimit) as any[]);
+    let projectMeta = loadProjectMeta(db);
+
+    const runFtsQuery = (): any[] => {
+      const whereClauses: string[] = ["cards_fts MATCH ?"];
+      const params: any[] = [qSpec.ftsQuery];
+
+      if (projFilter) {
+        whereClauses.push(
+          "(c.project = ? OR (c.card_type = 'skill' AND (c.applies_to LIKE ? OR c.applies_to LIKE '%|*|%')))"
+        );
+        params.push(projFilter, `%|${projFilter}|%`);
+      } else if (!incPrivate) {
+        // Filter out private cards & private projects BEFORE LIMIT so many private matches can never crowd out public cards!
+        whereClauses.push("c.visibility = 'public'");
+        const privProjects = [...projectMeta.entries()]
+          .filter(([, m]) => m.visibility !== "public")
+          .map(([p]) => p);
+        if (privProjects.length > 0) {
+          whereClauses.push(`c.project NOT IN (${privProjects.map(() => "?").join(", ")})`);
+          params.push(...privProjects);
+        }
+      }
+
+      if (!incInactive) {
+        whereClauses.push("c.status = 'active'");
+        const inactiveProjects = [...projectMeta.entries()]
+          .filter(([, m]) => m.status !== "active")
+          .map(([p]) => p);
+        if (inactiveProjects.length > 0) {
+          whereClauses.push(`c.project NOT IN (${inactiveProjects.map(() => "?").join(", ")})`);
+          params.push(...inactiveProjects);
+        }
+      }
+
+      params.push(candidateLimit);
+      const sql = `SELECT c.id, c.title, c.project, c.card_type, c.status, c.visibility,
+                          c.tags, c.applies_to, c.skill_path, c.trigger_when, c.last_verified, c.author,
+                          c.body, c.rel_path,
+                          bm25(cards_fts, 0.0, 5.0, 3.0, 1.0, 1.5) AS rank,
+                          snippet(cards_fts, 3, '[', ']', '...', 28) AS snip
+                   FROM cards_fts
+                   JOIN cards c ON c.id = cards_fts.id
+                   WHERE ${whereClauses.join(" AND ")}
+                   ORDER BY rank ASC
+                   LIMIT ?`;
+      return db.query(sql).all(...params) as any[];
+    };
 
     // 1. Spinal Reflex: SQLite FTS5 BM25
     let rawRows = runFtsQuery();
@@ -1154,22 +1169,27 @@ export function search(
         // Verify candidate hits against disk (<1ms): catches hand-edits to text or visibility: private immediately!
         try {
           if (verifyCandidatesOnDisk(home, db, rawRows)) {
+            projectMeta = loadProjectMeta(db);
             rawRows = runFtsQuery();
           }
         } catch {}
-      } else {
-        // 0-hit cache miss on a large vault: run one full-stat fallback to catch hand-edited cards with new terms
-        try {
-          const fallback = syncIndex(home, db, { forceFullScan: true });
-          didFullScan = true;
-          if (fallback.addedOrUpdated > 0 || fallback.deleted > 0) {
-            rawRows = runFtsQuery();
-          }
-        } catch {}
+      } else if (!opts.watcherActive) {
+        // Only run 0-hit full-stat fallback on small/medium vaults (<= 500 files) so 5,000-card 0-hit searches stay fast
+        // (Large vaults refresh all hand-edits via wake, MCP startup scan + fs.watch, or `memtree index`).
+        const indexedCount =
+          (db.query("SELECT COUNT(*) as n FROM indexed_files").get() as { n: number } | null)?.n || 0;
+        if (indexedCount <= ZERO_HIT_FALLBACK_MAX_FILES) {
+          try {
+            const fallback = syncIndex(home, db, { forceFullScan: true });
+            didFullScan = true;
+            if (fallback.addedOrUpdated > 0 || fallback.deleted > 0) {
+              projectMeta = loadProjectMeta(db);
+              rawRows = runFtsQuery();
+            }
+          } catch {}
+        }
       }
     }
-
-    const projectMeta = loadProjectMeta(db);
 
     interface ScoredRow {
       row: any;

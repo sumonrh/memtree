@@ -140,10 +140,10 @@ const PLACEHOLDER_VAL_RE =
   /^(?:\$\{|\{\{|<|your[_-]|changeme|placeholder|example|dummy|redacted|none|null|false|true|replace[_-]?me|xxx+|todo\b)/i;
 
 const CODE_REF_VAL_RE =
-  /^(?:(?:process|bun|deno|import\.meta|globalThis)\.env(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\s*['"][^'"]+['"]\s*\])|os\.(?:environ(?:\[\s*['"][^'"]+['"]\s*\]|\.get\([^)]*\))|getenv\([^)]*\))|ENV\[\s*['"][^'"]+['"]\s*\]|\$[A-Z_][A-Z0-9_]*|\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>)$/i;
+  /^(?:(?:process|bun|deno|import\.meta|globalThis)\.env(?:\.[A-Za-z_][A-Za-z0-9_]*|\s*\[\s*['"][^'"]+['"]\s*\])|os\.(?:environ(?:\s*\[\s*['"][^'"]+['"]\s*\]|\s*\.get\s*\([^)]*\))|getenv\s*\([^)]*\))|ENV\s*\[\s*['"][^'"]+['"]\s*\]|\$[A-Z_][A-Z0-9_]*|\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>)$/i;
 
 const MEMBER_CHAIN_RE =
-  /^(?!eyJ)[a-z_$][a-zA-Z0-9_$]{0,24}(?:\.[a-zA-Z_$][a-zA-Z0-9_$]{0,24}|\[\s*['"][A-Za-z0-9_.-]{1,40}['"]\s*\])+(?:\([^)]*\))?$/;
+  /^(?!eyJ)[a-z_$][a-zA-Z0-9_$]{0,24}(?:\.[a-zA-Z_$][a-zA-Z0-9_$]{0,24}|\s*\[\s*['"][A-Za-z0-9_.-]{1,40}['"]\s*\])+(?:\s*\([^)]*\))?$/;
 
 const FILE_PATH_VAL_RE =
   /^(?:https?:\/\/|\/|\.\/|\.\.\/|~[\\/]|[A-Za-z]:[\\/])|^[a-z0-9_.-]+(?:[\\/][a-z0-9_.-]+)+\.(?:pem|key|crt|cer|p12|pfx|jks|pub|txt|json|yaml|yml|toml|ini|conf|cfg|env|secret|secrets|ts|js|py|md)$/i;
@@ -190,8 +190,74 @@ const COMMON_PROSE_WORDS = new Set([
   "keychain",
 ]);
 
+const PASSPHRASE_PROSE_STOP_WORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "into",
+  "via",
+  "use",
+  "uses",
+  "using",
+  "must",
+  "should",
+  "never",
+  "always",
+  "only",
+  "not",
+  "are",
+  "was",
+  "will",
+  "can",
+  "has",
+  "have",
+  "been",
+  "before",
+  "after",
+  "every",
+  "stored",
+  "loaded",
+  "read",
+  "set",
+  "passed",
+  "kept",
+  "sent",
+  "checked",
+  "provided",
+  "handled",
+  "admin",
+  "user",
+  "login",
+  "vault",
+  "env",
+  "config",
+  "bcrypt",
+  "argon",
+  "scrypt",
+  "token",
+  "secret",
+  "key",
+  "password",
+  "file",
+  "server",
+  "client",
+  "database",
+  ...COMMON_PROSE_WORDS,
+]);
+
 const ENGLISH_PROSE_SUFFIX_RE =
   /^(?:[A-Z]?[a-z]{3,16})(?:tion|sion|ment|ness|ance|ence|ship|able|ible|ized|ised|ated|ting|ing|ed)$/;
+
+function looksLikeMultiwordPassphrase(key: string, lineRest: string): boolean {
+  if (!/pass/i.test(key)) return false;
+  const cleaned = lineRest.trim().replace(/[.;,]+$/, "");
+  if (cleaned.length < 18 || cleaned.length > 80) return false;
+  if (!/^[a-z]{3,16}(?:\s+[a-z]{3,16}){2,5}$/.test(cleaned)) return false;
+  const words = cleaned.split(/\s+/);
+  return words.every((w) => !PASSPHRASE_PROSE_STOP_WORDS.has(w));
+}
 
 function looksLikeSecretValue(
   key: string,
@@ -264,16 +330,24 @@ export function detectSecrets(text: string): string[] {
       isQuoted = true;
       trailing = lineRest.slice(endQuote + 1);
     } else {
-      // Unquoted expression: keep bracketed/parenthesized code refs intact (e.g. process.env['API_KEY'])
-      const tokMatch = lineRest.match(/^([^\s,;})]+(?:\['[^']+'\]|\["[^"]+"\]|\([^)]*\))?)/);
-      if (!tokMatch) continue;
-      val = tokMatch[1].replace(/[.,;:]+$/, "");
-      trailing = lineRest.slice(tokMatch[0].length);
+      // Unquoted expression: keep spaced bracketed/parenthesized code refs intact (e.g. process.env[ 'API_KEY' ], os.getenv( 'API_KEY' ))
+      const codeExprMatch = lineRest.match(
+        /^([A-Za-z_$][A-Za-z0-9_$.]*(?:\s*\[\s*['"][^'"]+['"]\s*\]|\s*\(\s*[^)\r\n]{0,80}\s*\)))/
+      );
+      if (codeExprMatch) {
+        val = codeExprMatch[1];
+        trailing = lineRest.slice(codeExprMatch[0].length);
+      } else {
+        const tokMatch = lineRest.match(/^([^\s,;})]+)/);
+        if (!tokMatch) continue;
+        val = tokMatch[1].replace(/[.,;:]+$/, "");
+        trailing = lineRest.slice(tokMatch[0].length);
+      }
     }
 
     // Followed by natural English prose words on the same line (e.g. " every hour", " for admin login")
     const followedByProse = /^\s+[A-Za-z]{2,}/.test(trailing);
-    if (looksLikeSecretValue(key, val, isQuoted, followedByProse)) {
+    if (looksLikeSecretValue(key, val, isQuoted, followedByProse) || (!isQuoted && looksLikeMultiwordPassphrase(key, lineRest))) {
       hits.push("Hardcoded password or secret assignment");
       break;
     }
@@ -445,8 +519,8 @@ export function estimateTokens(text: string): number {
 
 const REQUIRED_GITIGNORE_LINES = [
   ".index/",
-  "MEMORY.md",
-  "projects/*/GOAL.md",
+  "/MEMORY.md",
+  "/projects/*/GOAL.md",
   "inbox/queue.jsonl",
   "inbox/*.tmp",
   "inbox/.dream.lock",
@@ -463,7 +537,9 @@ export function ensureVaultGitignore(home: string): void {
   try {
     const raw = fs.readFileSync(gitignore, "utf8");
     const existing = new Set(raw.split(/\r?\n/).map((l) => l.trim()));
-    const missing = REQUIRED_GITIGNORE_LINES.filter((l) => !existing.has(l));
+    const missing = REQUIRED_GITIGNORE_LINES.filter(
+      (l) => !existing.has(l) && !existing.has(l.replace(/^\//, ""))
+    );
     if (missing.length > 0) {
       const prefix = raw.endsWith("\n") || raw.length === 0 ? "" : "\n";
       fs.appendFileSync(gitignore, prefix + missing.join("\n") + "\n", "utf8");

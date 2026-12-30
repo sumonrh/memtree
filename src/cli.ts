@@ -102,7 +102,7 @@ COMMANDS:
        [--visibility public|private] [--tags a,b] [--applies-to p1,p2] [--path <p>]
        [--trigger "..."] [--version <v>] [--verified YYYY-MM-DD] [--author <name>] [--allow-secrets]
   delete <id>                             Delete a memory card from disk and index
-  search <query> [--project <p>] [--limit 6] [--budget 400] [--include-superseded] [--include-private] [--json]
+  search <query> [--project <p>] [--limit 6] [--budget 400] [--include-superseded] [--include-private] [--refresh] [--json]
   wake [--project <p> | --cwd <dir>] [--budget 600]
                                           Token-budgeted identity-first wake-up
   scan <repo-dir> [--project <p>] [--visibility public|private] [--init-profile] [--apply] [--json]
@@ -295,8 +295,16 @@ async function main(): Promise<void> {
       const budget = Number.parseInt(flagVal(sub, "--budget") || "400", 10);
       const includeSuperseded = hasFlag(sub, "--include-superseded");
       const includePrivate = hasFlag(sub, "--include-private");
+      const refresh = hasFlag(sub, "--refresh");
       const t0 = performance.now();
-      const hits = idx.search(home, query, { project, limit, tokenBudget: budget, includeSuperseded, includePrivate });
+      const hits = idx.search(home, query, {
+        project,
+        limit,
+        tokenBudget: budget,
+        includeSuperseded,
+        includePrivate,
+        refresh,
+      });
       const ms = performance.now() - t0;
       if (hasFlag(sub, "--json")) {
         console.log(JSON.stringify(hits, null, 2));
@@ -311,8 +319,10 @@ async function main(): Promise<void> {
             `  ${i + 1}. [${h.project} / ${h.cardType}] ${h.title}${privTag}${staleTag} (id: ${h.id}, via: ${h.via}, score: ${h.score.toFixed(2)}${skillMeta}${authorMeta})\n     ${h.snippet}`
           );
         });
-        if (hits.length === 0 && idx.getIndexedFileCount(home) > 500) {
-          console.log("  Hint: large vault (>500 files) — if you edited Markdown files by hand, run `memtree index` to refresh.");
+        if (hits.length === 0 && !refresh && idx.getIndexedFileCount(home) > 500) {
+          console.log(
+            "  Hint: large vault (>500 files) — if you edited Markdown files by hand, re-run with `--refresh` or run `memtree index`."
+          );
         }
       }
       break;

@@ -1142,6 +1142,7 @@ export function search(
     tokenBudget?: number;
     includeSuperseded?: boolean;
     includePrivate?: boolean;
+    refresh?: boolean;
     db?: Database;
     dirtyRelPaths?: string[];
     watcherActive?: boolean;
@@ -1153,7 +1154,11 @@ export function search(
     const projFilter = opts.project ? slugify(opts.project) : null;
     let didFullScan = false;
     try {
-      const syncRes = syncIndex(home, db, { projectHint: projFilter, dirtyRelPaths: opts.dirtyRelPaths });
+      const syncRes = syncIndex(home, db, {
+        forceFullScan: Boolean(opts.refresh),
+        projectHint: projFilter,
+        dirtyRelPaths: opts.dirtyRelPaths,
+      });
       didFullScan = syncRes.fullScanned;
     } catch {}
 

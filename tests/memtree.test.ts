@@ -1294,6 +1294,11 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
       "api_key: must-be-rotated",
       "password: authentication",
       "access_token: refreshed every hour",
+      "api_key: process.env[ 'API_KEY' ]",
+      "api_key: os.getenv( 'API_KEY' )",
+      'api_key: os.environ.get( "API_KEY" )',
+      "password: required for admin login",
+      "password: hashed with bcrypt before storing",
     ]) {
       expect(() =>
         vault.addCard(vaultHome, { project: "sec", title: "Safe Note", body: safeSample })
@@ -1303,6 +1308,7 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
     // Blocked: passphrases, ALL_CAPS+digits passwords, camelCase keys, AWS_SECRET_ACCESS_KEY, and JSON-style secrets
     for (const secretSample of [
       "password: correcthorsebattery",
+      "password: correct horse battery staple",
       "password: ILOVE_YOU_2024",
       "apiKey: 'myRealSecretKey9876'",
       'apiKey: "supersecretapikey"',
@@ -1338,13 +1344,13 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
   });
 
   test(
-    "CLI prints a helpful memtree index hint when a >500-file search finds 0 hits (text mode only)",
+    "CLI prints a helpful --refresh/index hint on 0-hit >500-file search and --refresh catches hand edits immediately",
     () => {
-      vault.upsertProjectProfile(vaultHome, "huge", { purpose: "Hint test" });
+      vault.upsertProjectProfile(vaultHome, "huge", { purpose: "Hint & refresh test" });
       for (let i = 0; i < 510; i++) {
         fs.writeFileSync(
           path.join(vaultHome, "projects", "huge", `huge-${i}.md`),
-          `---\nid: huge_${i}\ntitle: "Huge ${i}"\nproject: huge\ntype: note\nstatus: active\nvisibility: public\nupdated: 1700000000\n---\n\nfillerword${i}\n`,
+          `---\nid: huge_${i}\ntitle: "Huge ${i}"\nproject: huge\ntype: note\nstatus: active\nvisibility: public\nupdated: 1700000000\n---\n\nsharedterm555 fillerword${i}\n`,
           "utf8"
         );
       }
@@ -1355,6 +1361,7 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
         encoding: "utf8",
       });
       expect(txtRes.status).toBe(0);
+      expect(txtRes.stdout).toContain("--refresh");
       expect(txtRes.stdout).toContain("memtree index");
 
       const jsonRes = spawnSync("bun", ["run", cliPath, "--home", vaultHome, "search", "nonexistentxyz999", "--json"], {
@@ -1362,10 +1369,116 @@ describe("17. SQL private pre-filtering, wake/MCP hand-edit sync, secret rules, 
       });
       expect(jsonRes.status).toBe(0);
       expect(JSON.parse(jsonRes.stdout)).toEqual([]);
+
+      // Hand-edit one card with a brand-new term -> explicit --refresh catches it even on a mixed query!
+      const editedFile = path.join(vaultHome, "projects", "huge", "huge-42.md");
+      fs.writeFileSync(
+        editedFile,
+        fs.readFileSync(editedFile, "utf8").replace("fillerword42", "fillerword42 freshedittoken777"),
+        "utf8"
+      );
+      const refRes = spawnSync(
+        "bun",
+        ["run", cliPath, "--home", vaultHome, "search", "freshedittoken777 sharedterm555", "--refresh", "--json"],
+        { encoding: "utf8" }
+      );
+      expect(refRes.status).toBe(0);
+      const hits = JSON.parse(refRes.stdout);
+      expect(hits.some((h: any) => h.id === "huge_42")).toBe(true);
+    },
+    30_000
+  );
+
+  test(
+    "dream-sync only untracks exact-depth MEMORY.md and projects/*/GOAL.md, preserving nested notes like projects/demo/notes/GOAL.md",
+    () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "memtree-sync-nested-"));
+      try {
+        const remoteDir = path.join(tmp, "remote.git");
+        const repoDir = path.join(tmp, "vault");
+        const cloneDir = path.join(tmp, "verify");
+        const cliPath = path.resolve(import.meta.dir, "..", "src", "cli.ts");
+        const scriptsDir = path.resolve(import.meta.dir, "..", "scripts");
+
+        const git = (cwd: string, args: string[]) => {
+          const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+          if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
+          return r.stdout;
+        };
+
+        git(tmp, ["init", "--bare", remoteDir]);
+        git(tmp, ["clone", remoteDir, repoDir]);
+        git(repoDir, ["config", "user.email", "tester@example.com"]);
+        git(repoDir, ["config", "user.name", "Tester"]);
+
+        vault.initVault(repoDir);
+        vault.upsertProjectProfile(repoDir, "demo", { purpose: "Nested GOAL regression" });
+        vault.addCard(repoDir, { project: "demo", title: "Base Note", body: "Base body." });
+        vault.runDream(repoDir);
+
+        // Simulate a legacy vault tracking MEMORY.md & projects/demo/GOAL.md PLUS nested user notes named GOAL.md / MEMORY.md
+        const nestedDir = path.join(repoDir, "projects", "demo", "notes");
+        fs.mkdirSync(nestedDir, { recursive: true });
+        const nestedGoal = path.join(nestedDir, "GOAL.md");
+        const nestedMem = path.join(nestedDir, "MEMORY.md");
+        fs.writeFileSync(nestedGoal, "# Personal Goal Notes\n\nv1 committed content.\n", "utf8");
+        fs.writeFileSync(nestedMem, "# Personal Memory Notes\n\nv1 committed memory.\n", "utf8");
+        fs.writeFileSync(path.join(repoDir, ".gitignore"), ".index/\n*.db*\n", "utf8");
+
+        git(repoDir, ["add", "-f", "MEMORY.md", "projects/demo/GOAL.md", "projects/demo/notes/GOAL.md", "projects/demo/notes/MEMORY.md", ".gitignore", "projects/demo/"]);
+        git(repoDir, ["commit", "-m", "legacy vault with nested GOAL.md"]);
+        git(repoDir, ["push", "-u", "origin", "HEAD"]);
+
+        // Stage an edit to the nested note (and keep working tree slightly different to verify staged-only edits aren't dropped!)
+        fs.writeFileSync(nestedGoal, "# Personal Goal Notes\n\nv2 staged edit that MUST survive sync.\n", "utf8");
+        git(repoDir, ["add", "projects/demo/notes/GOAL.md"]);
+
+        // Run the platform-native dream-sync script
+        if (process.platform === "win32") {
+          const shim = path.join(tmp, "memtree-shim.cmd");
+          fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" run "${cliPath}" %*\r\n`, "utf8");
+          const ps1 = path.join(scriptsDir, "dream-sync.ps1");
+          const res = spawnSync(
+            "powershell",
+            ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, "-HomeDir", repoDir, "-MemTreeBin", shim, "-PushGit"],
+            { encoding: "utf8", timeout: 30_000 }
+          );
+          expect(res.status).toBe(0);
+        } else {
+          const shim = path.join(tmp, "memtree-shim.sh");
+          fs.writeFileSync(shim, `#!/usr/bin/env bash\nexec "${process.execPath}" run "${cliPath}" "$@"\n`, "utf8");
+          fs.chmodSync(shim, 0o755);
+          const sh = path.join(scriptsDir, "dream-sync.sh");
+          const res = spawnSync("bash", [sh, "--home", repoDir, "--push"], {
+            env: { ...process.env, MEMTREE_BIN: shim },
+            encoding: "utf8",
+            timeout: 30_000,
+          });
+          expect(res.status).toBe(0);
+        }
+
+        // Verify on a fresh clone from remote: generated caches untracked, nested user notes intact & updated!
+        git(tmp, ["clone", remoteDir, cloneDir]);
+        const trackedTopCaches = git(cloneDir, ["ls-files", "--", "MEMORY.md", "projects/demo/GOAL.md"]).trim();
+        expect(trackedTopCaches).toBe("");
+
+        const trackedNested = git(cloneDir, ["ls-files", "--", "projects/demo/notes/GOAL.md", "projects/demo/notes/MEMORY.md"])
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean);
+        expect(trackedNested).toContain("projects/demo/notes/GOAL.md");
+        expect(trackedNested).toContain("projects/demo/notes/MEMORY.md");
+        expect(fs.readFileSync(path.join(cloneDir, "projects", "demo", "notes", "GOAL.md"), "utf8")).toContain(
+          "v2 staged edit that MUST survive sync."
+        );
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
     },
     30_000
   );
 });
+
 
 
 

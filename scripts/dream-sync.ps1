@@ -86,9 +86,9 @@ function Assert-NoConflictMarkersInMarkdown {
 }
 
 function Untrack-LegacyGeneratedCaches {
-  $res = Invoke-Native -Command "git" -Arguments @("ls-files", "--", "MEMORY.md", "projects/*/GOAL.md") -CaptureOnly
+  $res = Invoke-Native -Command "git" -Arguments @("-c", "core.quotepath=false", "ls-files", "--", "MEMORY.md", "projects/*/GOAL.md") -CaptureOnly
   if ($res.ExitCode -ne 0) { return }
-  $tracked = @($res.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
+  $tracked = @($res.Lines | Where-Object { $_ -and $_.Trim() -ne "" -and (Is-GeneratedCachePath $_) })
   if ($tracked.Count -gt 0) {
     $rmArgs = @("rm", "-f", "-q", "--cached", "--ignore-unmatch", "--") + $tracked
     $rmRes = Invoke-Native -Command "git" -Arguments $rmArgs -CaptureOnly
@@ -101,7 +101,7 @@ function Untrack-LegacyGeneratedCaches {
 function Try-ResolveGeneratedCacheOnlyConflicts {
   $maxSteps = 20
   for ($step = 0; $step -lt $maxSteps; $step++) {
-    $diffRes = Invoke-Native -Command "git" -Arguments @("diff", "--name-only", "--diff-filter=U") -CaptureOnly
+    $diffRes = Invoke-Native -Command "git" -Arguments @("-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U") -CaptureOnly
     $unmerged = @($diffRes.Lines | Where-Object { $_ -and $_.Trim() -ne "" })
     if ($unmerged.Count -eq 0) {
       return $false

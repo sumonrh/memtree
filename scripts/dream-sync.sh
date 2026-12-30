@@ -59,10 +59,12 @@ assert_no_conflict_markers() {
 untrack_legacy_generated_caches() {
   local repo="$1"
   local tracked
-  tracked="$(git -C "$repo" ls-files -- 'MEMORY.md' 'projects/*/GOAL.md' 2>/dev/null || true)"
+  tracked="$(git -C "$repo" -c core.quotepath=false ls-files -- 'MEMORY.md' 'projects/*/GOAL.md' 2>/dev/null || true)"
   if [[ -n "$tracked" ]]; then
     while IFS= read -r rel; do
-      [[ -n "$rel" ]] && git -C "$repo" rm -f -q --cached --ignore-unmatch -- "$rel"
+      if [[ -n "$rel" ]] && is_generated_cache_path "$rel"; then
+        git -C "$repo" rm -f -q --cached --ignore-unmatch -- "$rel"
+      fi
     done <<< "$tracked"
   fi
 }
@@ -73,7 +75,7 @@ try_resolve_generated_cache_only_conflicts() {
   while [[ $step -lt 20 ]]; do
     step=$((step + 1))
     local unmerged
-    unmerged="$(git -C "$repo" diff --name-only --diff-filter=U 2>/dev/null || true)"
+    unmerged="$(git -C "$repo" -c core.quotepath=false diff --name-only --diff-filter=U 2>/dev/null || true)"
     [[ -z "$unmerged" ]] && return 1
     while IFS= read -r f; do
       [[ -z "$f" ]] && continue
